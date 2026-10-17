@@ -1,129 +1,74 @@
-## Neorest Architecture
+# Architecture
 
-For the connection/session lifecycle specifically, see [docs/connections.md](/Users/dk/repos/neorest/docs/connections.md).
+Neorest has one route table and one logical connection per client. The Rust
+implementation is in `src/`. The browser SDK lives in `clients/javascript/`;
+there is no JavaScript server runtime.
 
-### Workspace
+## Request path
 
-- `packages/neorest`: published runtime package
-- `packages/tests`: Vitest coverage
-- `packages/benchmark`: benchmark and stress scripts
-- `packages/playground`: demo apps
+HTTP, WebSocket and WebTransport decode a request, select a registered method
+and path, await the handler, and encode its reply. Plain HTTP authenticates each
+request. Persistent transports authenticate once and carry the immutable identity
+through their logical connection. Callback execution shares one timeout, shutdown
+and panic boundary. Unwinding application panics return a generic 500 response.
 
-### Runtime layout
+`Router` builds an immutable matchit route table. `Server` shares it using `Arc`.
+`Request` is an owned struct passed to an async closure. Handlers return JSON or
+a status-bearing `Reply`. Existing Axum handlers continue to handle files, streams
+and application-specific HTTP responses.
 
-Inside `packages/neorest/src`:
+## State and ownership
 
-- `core/`: shared protocol types, `ConnectionBase`, router, server connection, auth helper, path matching
-- `node/`: `NodeRouter`, HTTP server adapter, Node-only transports
-- `transports/`: client transports for WebTransport, WebSocket, HTTP
-  long-polling, and adaptive auto-upgrade
-- `Client.ts` and `ClientConnection.ts`: public client API and client-side connection state
-- `LiveSession.ts`: browser WebRTC lifecycle, media tracks, data channels, and
-  route-based signaling
-- `core/LiveServerManager.ts`: server-terminated WebRTC negotiation and
-  lifecycle around an injected Node peer-connection implementation
-- `core/LiveRoomManager.ts`: optional signaling relay for two client peers
+`session.rs` contains connection identity, metadata, subscriptions, bounded
+outbound messages, a bounded reply cache, and the current transport generation.
+A generation prevents a replaced transport from consuming new messages or closing
+its replacement. A WebTransport/WebSocket upgrade consumes a short-lived ticket
+and preserves the logical session and subscriptions. Reconnect reauthenticates;
+it cannot change the retained identity. The HTTP client ID and single-use upgrade
+ticket live in that session; replacing its transport discards old credentials.
 
-### Core model
+The server indexes concrete subscription paths to weak connection references.
+Broadcast only visits listeners for that path. A matching topic policy checks
+both subscription and delivery. Messages are serialized once and shared by
+reference. Slow consumers are closed instead of growing a queue without a bound.
 
-- `ConnectionBase` owns message IDs, response correlation, duplicate-request
-  handling, headers, rate limiting, and response callbacks.
-- `ClientConnection` extends it with reconnect logic, route validation, route subscriptions, and auth headers.
-- `ServerConnection` extends it with route handling, immutable handshake
-  identity, inbound rate limiting, and subscription management callbacks wired
-  by `Router`.
-- `Router` stores inbound handlers and outbound subscription matchers, then delegates actual I/O to a server adapter.
+Short synchronous mutex sections protect maps and queues. They never span an
+await. One async lock serializes incoming requests per connection; an admission
+limit bounds its waiters. A single maintenance task expires idle HTTP sessions
+and disconnected sessions. Socket tasks own their connection lease, so cancellation
+also releases transport ownership.
 
-### Protocol
+## Modules
 
-The transport layer moves `MsgWrapper` envelopes containing typed messages:
+| Module | Responsibility |
+| --- | --- |
+| `router.rs` | Route dispatch, authorization, sessions, subscriptions and broadcasts |
+| `session.rs` | Connection state, queue limits and transport ownership |
+| `protocol.rs` | JSON envelopes compatible with the existing browser client |
+| `http.rs` | Axum composition, HTTP polling, WebSocket and origins |
+| `client.rs` | Native HTTP/WebSocket client, request correlation and explicit reconnect |
+| `webtransport.rs` | Optional wtransport endpoint and framed stream |
+| `rooms.rs` | Two-peer signaling relay, without a media engine |
+| `live.rs` | Optional native WebRTC signaling and peer lifecycle |
 
-- route requests: `ROUTE_MESSAGE`
-- subscriptions: `ON_ROUTE`, `OFF_ROUTE`
-- metadata: `DATA_SET`
-- liveness: `PING`
-- replies: `RESPONSE`
-- live-session control: ordinary route envelopes using the `LIVE` verb
+There is no transport trait hierarchy, server-adapter framework, mutable route
+middleware stack, callback registry, or duplicated path-matching engine. Standard
+Axum/Tower features handle host-level concerns. WebRTC uses the native peer API
+instead of another wrapper for tracks and data channels.
 
-User-facing request methods return `RouteResponse<T>`. Subscription callbacks receive `BroadcastEvent<T>`.
+## Guarantees
 
-### Client transports
+Requests are sequential per connection and concurrent across connections.
+Duplicate IDs reuse bounded cached replies; this is not durable idempotency.
+Timeouts and disconnects can leave a mutation's outcome unknown. Clients do not
+replay those mutations automatically.
 
-- `WebSocketTransport`: browser-style WebSocket client transport
-- `HttpTransport`: handshake + held long-poll/send HTTP fallback under `/.neorest`
-- `WebTransportTransport`: exchanges the authenticated HTTP bootstrap for a
-  single-use HTTP/3 upgrade and adapts one framed bidirectional stream
-- `AutoTransport`: connects over HTTP first, then tries WebTransport and
-  WebSocket in preference order and falls back to held HTTP
+Events have no persistence or acknowledgment. A retained connection can queue
+events during its grace period, but transport failure can lose an event already
+handed to the socket. Reconnect requires snapshot refresh. Separate concurrent
+broadcast callers do not have a global ordering guarantee; applications should
+publish durable sequence numbers when ordering matters.
 
-### Node server side
-
-- `NodeRouter` is the public server entrypoint.
-- `NodeServerAdapter` can create a standalone HTTP/HTTPS server or expose
-  composable request and WebSocket-upgrade handlers for an existing server.
-- Plain HTTP access to registered routes is enabled by default and can be disabled with `disableHttpRoutes`.
-- WebSocket support can be disabled explicitly with `disableWebSocket`.
-- WebTransport support is opt-in. It runs through a small provider boundary so
-  the HTTP/3 implementation can be replaced without changing Router or
-  Connection code.
-- Handshake authentication can bind cookie-backed application identity to a
-  connection before any protocol message or subscription is accepted.
-- CORS, payload limits, held-poll duration, HTTP request limits, connection
-  limits, and per-connection protocol message limits are configurable.
-
-### Tested flows
-
-The test suite currently covers:
-
-- HTTP client to Node server request/response
-- WebSocket client to Node server request/response
-- auto transport HTTP-first flow with WS upgrade
-- auto transport HTTP-only fallback
-- plain HTTP routes
-- reconnect and subscription restoration
-- auth middleware and per-subscriber broadcast validation
-- handshake identity and subscription-registration authorization
-- existing-server handler composition
-- held long polling, configurable origins, and server-side limits
-- WebTransport framing, bootstrap tickets, immutable identity, and a real
-  HTTP/3 route flow
-- path conflict resolution and duplicate-subscription prevention
-- server-terminated live-route authorization, negotiation, ICE, and teardown
-- explicit one-to-one peer-room signaling and capacity
-- transport replacement without rebuilding healthy WebRTC sessions
-
-### Minimal usage
-
-```ts
-import { NodeRouter } from 'neorest/node';
-import { Client } from 'neorest';
-
-const router = new NodeRouter({ port: 8080 });
-
-router
-  .onGet('/ping', (ctx) => {
-    ctx.response = 'pong';
-  })
-  .onPost('/messages', (ctx) => {
-    ctx.response = ctx.data;
-    router.broadcast('/messages', { action: 'POST', data: ctx.data }, ctx.sender);
-  });
-
-await router.start();
-
-const client = new Client('http://localhost:8080', 'auto');
-await client.connect();
-
-await client.subscribe('/messages', (evt) => {
-  console.log(evt.data);
-});
-
-await client.post('/messages', { text: 'hello' });
-```
-
-### Notes
-
-- Browser clients use `neorest`.
-- Node servers use `neorest/node`.
-- Client-side routes disallow `:`, while server route patterns support parameters such as `/topic/:name`.
-- HTTP transport responses may contain multiple queued protocol messages; the client transport handles both single and array responses.
+Sessions and subscriptions belong to one process. Multi-instance deployments need
+sticky routing and application-owned fan-out. Neorest does not add a broker,
+durable event store, session scheduler, or distributed ownership protocol.

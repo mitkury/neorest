@@ -1,0 +1,93 @@
+{
+  "name": "neorest",
+  "version": "0.2.0",
+  "description": "Browser and JavaScript client for the Neorest Rust server",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "browser": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.browser.js"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.browser.cjs"
+        },
+        "default": "./dist/index.browser.js"
+      },
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      },
+      "default": "./dist/index.mjs"
+    },
+    "./browser": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.browser.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.browser.cjs"
+      }
+    }
+  },
+  "scripts": {
+    "prebuild": "npm run clean",
+    "build": "tsup",
+    "prepack": "npm run build",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\"",
+    "check": "tsc --noEmit",
+    "test": "npm run build && npm run check && cargo build --manifest-path ../../Cargo.toml --all-features --examples --locked && node --test tests/*.test.mjs",
+    "bench": "npm run build && cargo build --manifest-path ../../Cargo.toml --release --example server --locked && node benchmarks/native.mjs"
+  },
+  "author": "Dmitry Kury (https://dkury.com)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist"
+  ],
+  "devDependencies": {
+    "@roamhq/wrtc": "^0.10.0",
+    "@types/node": "^20.0.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.0.0",
+    "ws": "^8.21.1"
+  },
+  "keywords": [
+    "REST",
+    "WebSockets",
+    "WebTransport",
+    "API",
+    "Real-time",
+    "Subscriptions"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mitkury/neorest.git",
+    "directory": "clients/javascript"
+  },
+  "bugs": {
+    "url": "https://github.com/mitkury/neorest/issues"
+  },
+  "homepage": "https://github.com/mitkury/neorest#readme",
+  "overrides": {
+    "esbuild": "^0.28.1",
+    "picomatch": "^4.0.5",
+    "rollup": "^4.59.0"
+  }
+}

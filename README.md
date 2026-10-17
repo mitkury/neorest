@@ -1,295 +1,125 @@
 # Neorest
 
-Real-time routes on top of a REST-shaped API.
+REST routes you can subscribe to. A Rust server and native client, with a
+JavaScript SDK for browsers.
 
-Neorest lets you keep one route model for request/response and live updates:
+The server is entirely Rust. Axum handles HTTP and WebSocket; Tokio runs the
+async work. Optional features add WebTransport and WebRTC.
 
-- `GET`, `POST`, `DELETE` on routes
-- subscribe to the same routes for broadcasts
-- WebTransport or WebSocket when available, held HTTP long-polling fallback
-- plain HTTP access to registered server routes
+This is the unpublished `feat/native` rewrite. No consuming application has
+been switched. The former JavaScript server has been removed.
 
-## Install
+## Server
 
-```bash
-npm install neorest
+Use the local crate while the Rust API settles:
+
+```toml
+[dependencies]
+neorest = { path = "../neorest", default-features = false }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 ```
 
-New to Neorest? Start with the [simple, copy-paste examples](docs/examples.md)
-or run the [browser playgrounds](packages/playground).
+```rust
+use neorest::{Router, json};
 
-The Node server runtime requires Node.js 20 or newer. WebTransport server
-support additionally requires the optional HTTP/3 provider:
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = Router::new()
+        .get("/ping", |_| async { Ok(json!("pong")) })
+        .post("/messages", |request| async move {
+            request.server.broadcast(
+                "/messages", "POST", request.data.clone(),
+                request.connection.as_ref(), // exclude the sender
+            ).await?;
+            Ok(request.data)
+        })
+        .build();
 
-```bash
-npm install @fails-components/webtransport \
-  @fails-components/webtransport-transport-http3-quiche
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+    axum::serve(listener, server.axum()).await?;
+    server.shutdown();
+    Ok(())
+}
 ```
 
-Server-terminated live routes additionally require a Node WebRTC runtime:
+The same handlers serve ordinary HTTP, WebSocket, held HTTP polling, and
+optional WebTransport. `server.axum()` composes with other Axum routes and
+Tower middleware. Parameters use `/users/{id}`; catch-alls use `/files/{*path}`.
 
-```bash
-npm install @roamhq/wrtc
+## Clients
+
+Native Rust, with the default `client` feature:
+
+```rust
+use neorest::client::{Client, Options};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = Client::connect("http://127.0.0.1:8080", Options::default()).await?;
+    let mut events = client.events();
+    client.subscribe("/messages").await?;
+    println!("{}", client.get("/ping").await?);
+    println!("{:?}", events.recv().await?);
+    Ok(())
+}
 ```
 
-## Node.js server
-
-```ts
-import { NodeRouter } from 'neorest/node';
-
-const router = new NodeRouter({ port: 8080 });
-
-router
-  .onGet('/ping', (ctx) => {
-    ctx.response = 'pong';
-  })
-  .onPost('/messages', (ctx) => {
-    ctx.response = ctx.data;
-    router.broadcast('/messages', { action: 'POST', data: ctx.data }, ctx.sender);
-  });
-
-await router.start();
-```
-
-## Client
+Browser applications use the JavaScript client in `clients/javascript`:
 
 ```ts
 import { Client } from 'neorest';
 
 const client = new Client('http://localhost:8080', 'auto');
 await client.connect();
-
-const pong = await client.get<string>('/ping');
-
-await client.subscribe('/messages', (event) => {
-  console.log(event.action, event.data);
-});
-
+await client.subscribe('/messages', event => console.log(event.data));
 await client.post('/messages', { text: 'hello' });
 ```
 
-## Live audio, video, and data
+The native Rust client supports HTTP and WebSocket selection; the optional
+WebTransport module exposes a framed native stream. The JavaScript package
+contains only client code. There is no Rust/Wasm browser SDK.
 
-Live routes connect a browser to a WebRTC peer hosted by your Node server.
-Neorest owns authenticated signaling, trickle ICE, ordering, reconnect delivery,
-and peer lifecycle. Media and data-channel traffic flows over WebRTC rather
-than through JSON routes.
+## More
 
-```ts
-import wrtc from '@roamhq/wrtc';
+- [Rust API, authentication, transports and live media](docs/guide.md)
+- [Architecture and delivery guarantees](docs/architecture.md)
+- [Test coverage and commands](docs/testing.md)
+- [Migration choices and WorldAgents fit](docs/migration.md)
+- [Measured performance and reproduction](docs/benchmarks.md)
+- [Browser client](clients/javascript/README.md)
 
-const router = new NodeRouter({
-  port: 8080,
-  webRtc: wrtc,
-  connectionGracePeriodMs: 15_000,
-});
+## Repository
 
-router.onLive('/agents/:agentId/realtime', {
-  authorize: ({ connection, params }) => {
-    return agents.canRun(connection.getIdentity()?.id, params.agentId);
-  },
-  iceServers: async ({ connection }) => {
-    return turn.issueCredentials(connection.getIdentity()?.id);
-  },
-  open: async ({ params, peer }) => {
-    const agent = await agents.openRealtime(params.agentId);
-    peer.onTrack((event) => agent.acceptTrack(event.track));
-    peer.onDataChannel((channel) => agent.attachChannel(channel));
-    const outputTrack = agent.createAudioOutputTrack();
-    peer.addTrack(outputTrack);
-  },
-});
+```text
+src/                  Rust library: routes, sessions, transports and native client
+examples/             Runnable Rust server and client
+tests/                Rust integration tests
+clients/javascript/   Browser SDK, client tests and benchmark driver
+docs/                 API guide, architecture, migration and measurements
+benchmarks/           Saved measurements
 ```
 
-```ts
-const call = await client.live(`/agents/${agentId}/realtime`, {
-  audio: true,
-  receive: { audio: true },
-  data: {
-    events: { ordered: true },
-  },
-});
+## Develop
 
-call.onRemoteStream((stream) => {
-  remoteAudio.srcObject = stream;
-});
-call.onStateChange((state) => console.log(state));
+Rust 1.89 or newer. Building and testing the Rust library requires no Node.js.
 
-await call.leave();
+```sh
+cargo run --example server
+cargo run --example client                    # in another terminal
+cargo test --all-features --locked            # includes real QUIC and WebRTC
+cargo test --no-default-features --locked     # server without optional features
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo fmt --all --check
 ```
 
-Node has no built-in `RTCPeerConnection`, so the server injects a WebRTC runtime;
-Neorest performs the negotiation around it. Relayed two-client calls are also
-available explicitly through `router.onLiveRoom()`. See [docs/live.md](docs/live.md).
+Enable `webtransport` or `webrtc` only when used. The default `client` feature
+adds the native HTTP/WebSocket client.
 
-Client options support default request headers, request timeouts, and reconnect
-policy:
+Browser SDK development requires Node 20 or newer:
 
-```ts
-const client = new Client('http://localhost:8080', 'auto', {
-  timeout: 15_000,
-  headers: { 'x-client-name': 'web' },
-  reconnect: { maxAttempts: 10 },
-  transports: ['webtransport', 'websocket'],
-});
-
-client.onConnectionChange((connected) => {
-  if (connected) {
-    // Refetch durable snapshots after a restored connection.
-  }
-});
+```sh
+npm ci --prefix clients/javascript
+npm test --prefix clients/javascript         # builds Rust examples; includes audio echo
+npm run bench --prefix clients/javascript    # release Rust; saves measurements
 ```
-
-`auto` starts with a regular authenticated HTTP handshake, then selects the
-first advertised and available transport: WebTransport, WebSocket, and finally
-held HTTP. Routes and subscriptions do not change when the transport changes.
-
-## WebTransport
-
-Enable the optional HTTP/3 listener with the same TLS certificate used by the
-public endpoint:
-
-```ts
-import { readFileSync } from 'node:fs';
-import { NodeRouter } from 'neorest/node';
-
-const cert = readFileSync('/run/tls/fullchain.pem', 'utf8');
-const key = readFileSync('/run/tls/privkey.pem', 'utf8');
-const router = new NodeRouter({
-  port: 443,
-  ssl: { cert, key },
-  webTransport: {
-    // HTTP/3 is UDP. It may share the numeric port with HTTPS/TCP.
-    port: 443,
-    hostname: '0.0.0.0',
-    publicUrl: 'https://api.example.com/.neorest',
-    cert,
-    privateKey: key,
-  },
-});
-```
-
-WebTransport does not automatically send cookies or HTTP authentication.
-Neorest therefore authenticates the ordinary `GET /.neorest` bootstrap
-(including same-origin HttpOnly cookies) and returns a short-lived, single-use
-upgrade ticket. The immutable identity from that handshake is carried into the
-HTTP/3 connection. This also works on browsers predating caller-supplied
-WebTransport handshake headers.
-
-The WebTransport listener is optional because it needs an HTTP/3 implementation
-and UDP ingress. WebSocket and held HTTP remain supported fallbacks. See
-[docs/webtransport.md](docs/webtransport.md) for deployment details.
-
-## Plain HTTP routes
-
-Registered routes are also available over regular HTTP by default:
-
-```bash
-curl http://localhost:8080/ping
-curl -X POST http://localhost:8080/messages \
-  -H 'Content-Type: application/json' \
-  -d '{"text":"hello"}'
-```
-
-Neorest transport endpoints live under `/.neorest`:
-
-- `GET /.neorest` for handshake
-- `GET /.neorest?poll=true&clientId=...` for polling
-- `POST /.neorest?clientId=...` for sending protocol messages
-
-Set `disableHttpRoutes: true` on `NodeRouter` to expose only the transport endpoints.
-Set `maxRequestBodyBytes` to change the default 1 MiB JSON/WebSocket payload
-limit.
-
-## Existing Node or SvelteKit server
-
-`createHandlers()` lets a host server compose Neorest without opening another
-TCP listener:
-
-```ts
-import { createServer } from 'node:http';
-import { handler as svelteKitHandler } from './build/handler.js';
-import { NodeRouter } from 'neorest/node';
-
-const router = new NodeRouter({ disableHttpRoutes: true });
-const neorest = await router.createHandlers();
-
-const server = createServer(async (req, res) => {
-  if (await neorest.request(req, res)) return;
-  svelteKitHandler(req, res);
-});
-
-server.on('upgrade', (req, socket, head) => {
-  void neorest.upgrade(req, socket, head).then((handled) => {
-    if (!handled) socket.destroy();
-  });
-});
-
-server.listen(8080);
-```
-
-The host owns `server.listen()` and `server.close()`. If WebTransport is enabled,
-Neorest additionally owns the configured HTTP/3/UDP listener. Call
-`router.close()` to release all Neorest connections, listeners, and timers.
-
-## Cookie sessions and subscriptions
-
-Authenticate the native handshake once and bind a trusted, immutable identity
-to the connection:
-
-```ts
-const router = new NodeRouter({
-  cors: {
-    origin: 'https://app.example.com',
-    credentials: true,
-  },
-  authenticateConnection: async ({ headers }) => {
-    const session = await auth.api.getSession({ headers });
-    return session
-      ? { id: session.user.id, sessionId: session.session.id }
-      : null;
-  },
-});
-
-router
-  .onAuthorizeSubscription('/users/:userId/events', (connection, params) => {
-    return connection.getIdentity()?.id === params.userId;
-  })
-  .onValidateBroadcast('/users/:userId/events', (connection, params) => {
-    return connection.getIdentity()?.id === params.userId;
-  });
-```
-
-Returning `null` from `authenticateConnection` rejects the HTTP bootstrap or
-WebSocket handshake. Browsers send same-origin HttpOnly cookies automatically;
-application code does not need to expose a session token to JavaScript.
-
-`authenticateConnection` protects persistent Neorest transports. Plain HTTP
-routes remain ordinary independent requests and must use route middleware (or
-the host framework's authentication). Cookie-backed apps commonly set
-`disableHttpRoutes: true` and keep plain HTTP handling in their framework.
-
-The Node adapter also provides held long polling, configurable CORS, a default
-1 MiB payload limit, 600 HTTP requests/minute per client address, and a default
-100 protocol messages/second per connection. All limits are configurable.
-
-## Workspace layout
-
-- `packages/neorest`: published package
-- `packages/tests`: Vitest coverage for HTTP, WebSocket, WebTransport, reconnect, auth, and route matching
-- `packages/benchmark`: ad hoc benchmark scripts
-- `packages/playground`: small demo apps
-
-## Development
-
-```bash
-npm test
-```
-
-That builds `neorest` and runs the unit tests.
-
-For a short explanation of how Neorest connections, transport upgrades, and
-reconnects work, see [docs/connections.md](docs/connections.md).
-
-For the proposed Sila2 app API and WebRTC voice boundary, see
-[docs/sila2-integration.md](docs/sila2-integration.md).

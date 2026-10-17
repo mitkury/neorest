@@ -1,0 +1,47 @@
+[package]
+name = "neorest"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+description = "REST routes and live subscriptions, in Rust"
+license = "MIT"
+repository = "https://github.com/mitkury/neorest"
+readme = "README.md"
+include = ["/src/**", "/examples/**", "/tests/**", "/docs/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
+
+[features]
+default = ["client"]
+client = ["dep:reqwest", "dep:tokio-tungstenite"]
+webtransport = ["dep:wtransport"]
+webrtc = ["dep:webrtc"]
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+futures-util = { version = "0.3", features = ["sink"] }
+matchit = "0.8"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"], optional = true }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
+wtransport = { version = "0.7", optional = true }
+webrtc = { version = "0.14", optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "server"
+
+[[example]]
+name = "client"
+required-features = ["client"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

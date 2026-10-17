@@ -1,6 +1,0 @@
-{
-  "deno.enablePaths": [
-    "./packages/router-deno"
-  ],
-  "deno.lint": true,
-}

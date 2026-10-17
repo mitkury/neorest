@@ -1,9 +1,7 @@
 .git
 .DS_Store
-node_modules
 **/node_modules
-dist
 **/dist
-tmp
-packages/benchmark/artifacts
-npm-debug.log*
+target
+benchmarks/artifacts
+*.log

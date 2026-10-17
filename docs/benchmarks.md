@@ -1,205 +1,123 @@
-# Neorest Performance Benchmarks
+# Performance measurements
 
-## Overview
+Measured on 2026-10-16. [Raw observations](../benchmarks/results.json) include
+every repetition from the comparison made before removing the JavaScript server.
+That server and comparison harness are no longer part of the repository. These
+are historical local measurements of the two implementations,
+not a guaranteed language speedup or a production capacity estimate.
 
-This document presents comprehensive performance benchmarks for Neorest, covering connection establishment, message throughput, reconnection reliability, and concurrent connection handling under various load conditions. Results below were recorded on January 31, 2026. All benchmarks have been validated with multiple test runs to ensure consistency.
+## Result
 
-## Benchmarking Methodology
+The clearest improvement is lower process memory. WebSocket median throughput
+was 1.28–1.48 times Node in this run. Plain HTTP was mixed: 1.31 times at one
+connection and 0.90 times at 32 when comparing independent medians. The latter
+does not establish an HTTP regression: Rust was faster in two of the three
+paired repetitions, as detailed below. Fan-out was 1.11 times. There is no basis for
+claiming that every endpoint becomes dramatically faster just by using Rust.
 
-### Test Environment
-- **Platform**: Node.js with native WebSocket implementation
-- **Transport**: WebSocket connections with secret-based authentication
-- **Message Format**: JSON payloads with echo responses
-- **Test Machine**: macOS environment with standard Node.js runtime
-- **Validation**: Multiple test runs to ensure consistency and reliability
+Throughput below is operations/second: median of three repetitions, with the
+observed minimum–maximum in parentheses. Broadcast operations are publications,
+each delivered to all 32 listeners.
 
-### Test Scenarios
+| Workload | Node median (range) | Rust median (range) | Ratio of medians |
+| --- | ---: | ---: | ---: |
+| Plain HTTP, 1 connection | 13,510 (5,046–14,606) | 17,762 (6,267–18,090) | 1.31× |
+| Plain HTTP, 32 connections | 31,655 (7,133–33,153) | 28,601 (8,573–37,106) | 0.90× |
+| WebSocket, 1 connection | 17,196 (5,418–18,115) | 25,388 (5,885–25,650) | 1.48× |
+| WebSocket, 32 connections | 48,228 (39,202–48,769) | 61,534 (24,471–72,238) | 1.28× |
+| Broadcast to 32 subscribers | 3,210 (541–3,298) | 3,564 (685–3,642) | 1.11× |
+| Existing JS HTTP client, 1 connection | 925 (506–1,112) | 9,820 (1,123–9,998) | 10.61× |
 
-#### 1. Connection Performance
-- Measures time to establish WebSocket connection
-- Includes authentication and handshake overhead
-- Tested across multiple connection attempts for consistency
+For plain HTTP at 32 connections, the Rust/Node throughput ratios within each
+repetition were **1.12×, 1.20×, and 0.90×**. At one connection they were
+**1.34×, 1.24×, and 1.22×**. Independent medians summarize each runtime separately
+and can hide this variation; neither aggregation establishes a stable effect at
+32 connections. These sequential pairs also do not control for changing host load.
+No profiling has established a cause for the slower third repetition.
 
-#### 2. Message Throughput
-- Tests various message volumes: 5-1000 messages
-- Measures end-to-end message processing time
-- Uses Promise.all() for parallel message sending
+The host was busy: a late-run observation showed a one-minute load average of
+7.23 and five-minute average of 10.59 on eight logical cores. No builds or tests
+from this task ran during measurement. The broad ranges show substantial shared-host
+noise; the ratios are provisional. Repeat on an idle deployment-sized machine
+before choosing capacity targets. Three short samples are not confidence intervals.
 
-#### 3. Reconnection Reliability
-- Tests reconnection with secret preservation
-- Simulates connection drops and recovery
-- Validates functionality after reconnection
+## Latency and memory
 
-#### 4. Concurrent Connection Handling
-- Tests multiple simultaneous connections
-- Measures system stability under load
-- Tests connection cleanup and resource management
+Median of each repetition’s p95 latency and final server RSS:
 
-## Performance Results
+| Workload | Node p95 (ms) | Rust p95 (ms) | Node RSS (MiB) | Rust RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Plain HTTP, 1 connection | 0.082 | 0.061 | 76.3 | 3.2 |
+| Plain HTTP, 32 connections | 1.145 | 1.704 | 77.5 | 4.3 |
+| WebSocket, 1 connection | 0.062 | 0.045 | 101.3 | 3.5 |
+| WebSocket, 32 connections | 1.211 | 0.970 | 252.4 | 15.6 |
+| Broadcast to 32 subscribers | 0.383 | 0.369 | 75.9 | 4.1 |
+| Existing JS HTTP client, 1 connection | 2.124 | 0.121 | 86.1 | 3.7 |
 
-### Connection Performance
+At 500 idle WebSocket connections, median RSS was **76.0 MiB for Node** and
+**10.3 MiB for Rust**. Before those connections it was 68.2 MiB and 2.4 MiB.
+Thus most of the idle-memory advantage is process baseline; the added memory
+for 500 idle connections was similar, about 7.7–7.9 MiB. Rust uses 4 KiB initial
+WebSocket read buffers, which grow for larger messages, instead of the underlying
+library’s eagerly allocated 128 KiB default.
 
-**Low Load (3 connections):**
-- **Connection Time**: 1.45-10.65ms per connection
-- **Average**: ~4.5ms per connection
-- **Consistency**: Very stable across multiple runs
+RSS is a process snapshot, not peak usage or a heap profile. No garbage collection
+was forced. Active-request memory also reflects different reply caches: Rust
+retains up to 256 responses/4 MiB per connection, while JavaScript retains up to
+1,000 received-message entries. These are implementation and policy differences,
+not a pure measurement of language overhead.
 
-**High Load (10 connections):**
-- **Connection Time**: 0.95-32.14ms per connection
-- **Average**: ~5.3ms per connection
-- **Consistency**: Excellent scalability
+## The HTTP fallback improvement
 
-### Message Throughput
+The real existing JavaScript HTTP client, including its held poll, had a median
+of 925 operations/s against Node and 9,820 against Rust. This includes client
+scheduling and transport design, not just server execution. Rust can return a
+protocol response directly in the POST response without waiting for a poll.
 
-**Low Load:**
-- **5 messages**: ~1.64ms total (3,046 msg/s)
-- **10 messages**: ~1.77ms total (5,662 msg/s)
+A separate diagnostic sends protocol POSTs **without a concurrent poll**.
+Node then takes about 53 ms p50 because its adapter waits a fixed 50 ms before
+draining responses; Rust takes about 0.058 ms p50. That diagnostic is not the
+normal client path and its roughly 520× throughput ratio is not a Rust speedup.
+An existing Node client can receive a response through its poll before that POST
+completes. Both measurements remain in the raw data so the distinction is visible.
 
-**Medium Load:**
-- **25 messages**: ~2.85ms total (8,783 msg/s)
-- **50 messages**: ~2.62ms total (19,067 msg/s)
-- **100 messages**: ~1.16ms total (85,843 msg/s)
+## Method and reproduction
 
-**High Load:**
-- **200 messages**: ~7.24ms total (27,612 msg/s)
-- **500 messages**: ~0.17ms total (2,985,805 msg/s)
-- **1000 messages**: ~0.49ms total (2,046,212 msg/s)
+- Apple M2, eight logical cores, macOS/Darwin 25.5.0, arm64.
+- Node v22.23.3; rustc 1.96.1 (31fca3adb 2026-06-26); Rust release build with thin LTO.
+- One Rust Tokio worker and one Node process. No advantage from extra Rust workers.
+- 1,019-byte JSON payload, fully parsed and checked on every response.
+- Persistent HTTP connections; one outstanding request per connection.
+- 400 ms warm-up then two seconds measured, three repetitions, runtime order alternated.
+- Fresh server process per sample. Application/server protocol limits disabled.
+- The JS-client workload resets its hard-coded 100/s outbound throttle for both backends.
+- Broadcast latency includes receiving and validating every subscriber delivery, with
+  event-driven completion rather than timer polling. No dropped events are counted as success.
+- Raw WebSocket/HTTP workloads use the same Node driver for both servers. That driver
+  and loopback networking may become the bottleneck.
+- Core transports only: no TLS, database, authorization store, WAN, compression, or live media.
 
-### Reconnection Performance
+### Measuring the current Rust server
 
-**Consistent Results Across All Loads:**
-- **Reconnection Time**: ~103-107ms per reconnection
-- **Reliability**: 100% success rate
-- **Secret Preservation**: Perfect consistency
-- **Functionality**: Full message handling after reconnection
-
-### Concurrent Connection Handling
-
-**Low Load:**
-- **2 connections**: ~3.85ms total
-- **3 connections**: ~3.25ms total
-
-**Medium Load:**
-- **5 connections**: ~6.68ms total
-- **10 connections**: ~10.78ms total
-- **15 connections**: ~14.38ms total
-
-**High Load:**
-- **25 connections**: ~20.77ms total
-- **50 connections**: ~44.59ms total
-- **100 connections**: ~79.78ms total
-
-### Mixed Load Test
-
-**High-Stress Scenario:**
-- **20 concurrent connections**
-- **100 messages per connection** (2,000 total messages)
-- **Total Time**: ~73.99ms
-- **Effective Throughput**: ~27,032 messages/second
-- **Success Rate**: 100%
-
-## Key Performance Characteristics
-
-### Strengths
-
-1. **Excellent Scalability**: Performance improves with larger message batches due to efficient batching
-2. **Consistent Reconnection**: ~103-107ms reconnection time with 100% reliability across all test scenarios
-3. **Linear Connection Scaling**: Connection handling scales linearly up to 100+ concurrent connections
-4. **High Throughput**: Achieves 2M+ messages/second for large batches with perfect reliability
-5. **Low Latency**: Sub-millisecond response times for most scenarios
-6. **Zero Message Loss**: 100% message delivery success rate across all test scenarios
-
-### Performance Patterns
-
-1. **Batching Efficiency**: Larger message batches show better performance due to reduced overhead
-2. **Connection Overhead**: First connection typically takes ~8-11ms, subsequent connections are faster (~1-3ms)
-3. **Memory Efficiency**: System handles high concurrent loads without memory issues
-4. **Resource Cleanup**: Proper cleanup of connections and resources prevents memory leaks
-
-## Performance Comparison
-
-Based on industry standards and typical WebSocket library performance:
-
-- **Exceptional Throughput**: 2M+ messages/second for large batches significantly exceeds typical WebSocket libraries (usually 1,000-10,000 msg/s)
-- **Excellent Latency**: Sub-millisecond response times are industry-leading
-- **Fast Connection**: 0.95-32ms connection times are very competitive
-- **Reliable Reconnection**: ~103-107ms reconnection with secret preservation is robust
-- **High Concurrency**: 100+ concurrent connections with linear scaling is excellent
-
-## Benchmarking Tools
-
-Our comprehensive benchmarking suite includes:
-
-### Low Load Benchmarks
-- `benchmark.js`: Basic performance testing with 2-3 connections, 5-10 messages
-- Connection establishment and basic message throughput
-- Reconnection testing with secret preservation
-
-### Medium Load Benchmarks  
-- `medium-benchmark.js`: Intermediate load testing with 5-15 connections, 25-100 messages
-- Extended connection testing and message batching
-- Stress testing with moderate concurrent connections
-
-### High Load Benchmarks
-- `high-benchmark.js`: High-performance testing with 10-100 connections, 200-1000 messages
-- Maximum throughput testing with large message batches
-- Mixed load testing with 20 connections × 100 messages each
-- Extreme concurrent connection testing
-
-### Utility Scripts
-- `simple-test.js`: Basic functionality verification
-- `quick-benchmark.js`: Fast performance validation
-- `debug-benchmark.js`: Troubleshooting and debugging
-
-## Running Benchmarks
-
-```bash
-# Navigate to benchmark directory
-cd packages/benchmark
-
-# Run low load benchmarks
-node benchmark.js all
-
-# Run medium load benchmarks  
-node medium-benchmark.js all
-
-# Run high load benchmarks
-node high-benchmark.js all
-
-# Run specific benchmark types
-node benchmark.js connection
-node benchmark.js throughput
-node benchmark.js reconnection
-node benchmark.js stress
+```sh
+npm ci --prefix clients/javascript
+npm run bench --prefix clients/javascript
+# Optional longer samples after building:
+BENCH_MS=10000 BENCH_RUNS=5 node clients/javascript/benchmarks/native.mjs
 ```
 
-## Recommendations
+The client package contains the load generator; the measured server is Rust.
+The runner writes `benchmarks/artifacts/native.json` and leaves the historical
+comparison in `benchmarks/results.json` unchanged. Current runs measure only
+Rust, using the same workloads, payload and validation. They cannot reproduce
+the removed Node implementation's results. Do not compare new runs to that old
+baseline as though they were measured under the same conditions.
 
-### For Development
-1. **Use Appropriate Load Levels**: Start with low/medium benchmarks for development, high load for optimization
-2. **Monitor Resource Usage**: Track memory and CPU usage during high-load scenarios
-3. **Test Reconnection**: Always validate reconnection behavior with secret preservation
-4. **Batch Optimization**: Use larger message batches for better throughput when possible
+The Rust library does not require Node at runtime or to run its Cargo tests.
 
-### For Production
-1. **Comprehensive Testing**: Run all benchmark levels before production deployment
-2. **Performance Monitoring**: Implement monitoring for connection times, message throughput, and error rates
-3. **Capacity Planning**: Use benchmark results for capacity planning (2M+ msg/s for large batches)
-4. **Load Balancing**: Consider load balancing for scenarios requiring >100 concurrent connections
-
-## Conclusion
-
-Neorest demonstrates **exceptional performance characteristics** with:
-
-- **2M+ messages/second throughput** for large batches
-- **Sub-millisecond latency** for most scenarios  
-- **100% message delivery reliability** across all test scenarios
-- **Linear scaling** up to 100+ concurrent connections
-- **Consistent ~103-107ms reconnection** with perfect secret preservation
-
-The system is **production-ready** with robust performance characteristics that exceed industry standards for WebSocket libraries.
-
----
-
-*Last Updated: January 31, 2026*
-*Status: Validated - Production Ready*
+Functional validation separately covers Rust HTTP/WS/QUIC, authentication and
+revocation, duplicates, limits, cancellation, reconnect and shutdown; native WebRTC
+data channels; two-peer room signaling; native and JavaScript clients against Rust;
+and a real audio echo through the existing JS client. It does not establish
+TURN interoperability, mobile/browser-device behavior, impaired-network audio quality,
+or end-to-end WorldAgents performance.

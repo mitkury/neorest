@@ -4,7 +4,7 @@
   "sources": [
     "README.md",
     "docs/architecture.md",
-    "package.json"
+    "Cargo.toml"
   ],
   "output": {
     "cursor": true,
