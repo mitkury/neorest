@@ -1,14 +1,14 @@
-import { Connection } from "./Connection";
-import { CommunicationStrategy } from "./communicationStrategies/CommunicationStrategy";
-import { WebSocketStrategy } from "./communicationStrategies/WebSocketStrategy";
-import { HttpStrategy } from "./communicationStrategies/HttpStrategy";
+import { Connection } from "./Connection.ts";
+import type { CommunicationStrategy } from "./communicationStrategies/CommunicationStrategy.ts";
+import { WebSocketStrategy } from "./communicationStrategies/WebSocketStrategy.ts";
+import { HttpStrategy } from "./communicationStrategies/HttpStrategy.ts";
 import {
   new_MsgSubscribeToRoute,
   new_MsgUnsubscribeFromRoute,
   type Payload,
   type RouteResponse,
   type RouteVerb,
-} from "./types";
+} from "./types.ts";
 
 export class Client {
   private conn: Connection;
