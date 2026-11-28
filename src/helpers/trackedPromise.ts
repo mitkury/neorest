@@ -1,31 +1,25 @@
 export class TrackedPromise<T> {
   private _original: Promise<T> | T;
   private _promise: Promise<T>;
-  private _isPending: boolean = true;
-  private _isFulfilled: boolean = false;
-  private _isRejected: boolean = false;
+  private state: "pending" | "fulfilled" | "rejected";
 
   constructor(promiseOrValue: Promise<T> | T) {
     this._original = promiseOrValue;
 
     if (promiseOrValue instanceof Promise) {
-      this._promise = new Promise<T>((resolve, reject) => {
-        promiseOrValue.then(
-          (value) => {
-            this._isPending = false;
-            this._isFulfilled = true;
-            resolve(value);
-          },
-          (reason) => {
-            this._isPending = false;
-            this._isRejected = true;
-            reject(reason);
-          }
-        );
-      });
+      this.state = "pending";
+      this._promise = promiseOrValue.then(
+        (value) => {
+          this.state = "fulfilled";
+          return value;
+        },
+        (reason) => {
+          this.state = "rejected";
+          throw reason;
+        },
+      );
     } else {
-      this._isPending = false;
-      this._isFulfilled = true;
+      this.state = "fulfilled";
       this._promise = Promise.resolve(promiseOrValue);
     }
   }
@@ -35,15 +29,15 @@ export class TrackedPromise<T> {
   }
 
   get isPending(): boolean {
-    return this._isPending;
+    return this.state === "pending";
   }
 
   get isFulfilled(): boolean {
-    return this._isFulfilled;
+    return this.state === "fulfilled";
   }
 
   get isRejected(): boolean {
-    return this._isRejected;
+    return this.state === "rejected";
   }
 
   then<TResult1 = T, TResult2 = never>(

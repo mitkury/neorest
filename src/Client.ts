@@ -10,15 +10,23 @@ import {
   type RouteVerb,
 } from "./types.ts";
 
+type ClientState =
+  | { status: "idle" | "connecting" | "connected" | "closed" }
+  | { status: "retrying"; timer: ReturnType<typeof setTimeout> };
+
+type Subscription = {
+  callback: (broadcast: { action: "POST" | "DELETE" | "UPDATE"; data: Payload }) => void;
+  state:
+    | { status: "waiting" | "subscribing"; resolve: () => void; reject: (error: Error) => void }
+    | { status: "active" };
+};
+
 export class Client {
   private conn: Connection;
-  private isFullyConnected = false;
-  private url?: string;
-  private subscribedRoutes: Record<
-    string,
-    (broadcast: { action: "POST" | "DELETE"; data: Payload }) => void
-  > = {};
-  private reconnectTimeout: number | ReturnType<typeof setTimeout> = -1;
+  private state: ClientState = { status: "idle" };
+  private url: string;
+  private subscribedRoutes = new Map<string, Subscription>();
+  private attempt = 0;
 
   constructor(url?: string, strategyType: 'websocket' | 'http' = 'websocket') {
     if (url) {
@@ -45,24 +53,23 @@ export class Client {
 
   private setupConnectionHandlers() {
     this.conn.onRouteMessage = async (_, msg) => {
-      const sub = this.subscribedRoutes[msg.route];
+      const sub = this.subscribedRoutes.get(msg.route);
       if (sub) {
         const action = msg.verb as "POST" | "DELETE";
-        sub({ data: msg.data, action: action });
+        sub.callback({ data: msg.data, action });
       }
     };
 
     this.conn.onClientConnect = () => {
+      if (this.state.status === "closed" || this.state.status === "retrying") return;
       console.log("Connected to a server");
-      this.isFullyConnected = true;
+      this.state = { status: "connected" };
+      for (const [route, sub] of this.subscribedRoutes) {
+        if (sub.state.status === "waiting") this.subscribe(route, sub);
+      }
     };
 
-    this.conn.onClose = () => {
-      this.isFullyConnected = false;
-      clearTimeout(this.reconnectTimeout);
-      console.error("Connection closed, re-connecting...");
-      this.reconnectTimeout = setTimeout(() => this.reconnect(), 500);
-    };
+    this.conn.onClose = () => this.scheduleReconnect();
   }
 
   public getURL() {
@@ -70,7 +77,7 @@ export class Client {
   }
 
   public isConnected() {
-    return this.isFullyConnected;
+    return this.state.status === "connected";
   }
 
   private static getUrlWithSecret(url: string, secret: string): string {
@@ -79,40 +86,50 @@ export class Client {
     return urlObject.toString();
   }
 
-  private async reconnect() {
-    if (!this.url) {
-      return;
-    }
-
-    // @TODO: consider making secret part of a strategy. E.g we don't need it for http.
-    const secret = this.conn.getSecret();
-    const urlWithSecret = Client.getUrlWithSecret(this.url, secret);
-    const newStrategy = this.createStrategy(this.conn.getStrategyType(), urlWithSecret);
-    await this.conn.setStrategy(newStrategy);
-    this.resubscribeToRoutes();
-  }
-
-  private resubscribeToRoutes() {
-    for (const route in this.subscribedRoutes) {
-      this.conn.post(new_MsgSubscribeToRoute(route), (response) => {
-        if (response.error) {
-          console.error(`Failed to resubscribe to route "${route}"`, response.error);
-        }
-      });
-    }
+  private scheduleReconnect() {
+    if (this.state.status === "closed" || this.state.status === "retrying") return;
+    this.attempt++;
+    console.error("Connection closed, re-connecting...");
+    const timer = setTimeout(() => {
+      if (this.state.status !== "retrying" || this.state.timer !== timer) return;
+      void this.setUrl(this.url).catch((error) => console.error("Reconnection failed", error));
+    }, 500);
+    this.state = { status: "retrying", timer };
   }
 
   public async setUrl(url: string, strategyType?: 'websocket' | 'http'): Promise<void> {
+    const urlWithSecret = Client.getUrlWithSecret(url, this.conn.getSecret());
+    const strategy = this.createStrategy(strategyType ?? this.conn.getStrategyType(), urlWithSecret);
+    if (this.state.status === "retrying") clearTimeout(this.state.timer);
     this.url = url;
-    const secret = this.conn.getSecret();
-    const urlWithSecret = Client.getUrlWithSecret(url, secret);
-    const newStrategyType = strategyType || this.conn.getStrategyType();
-    const newStrategy = this.createStrategy(newStrategyType, urlWithSecret);
-    await this.conn.setStrategy(newStrategy);
-    this.resubscribeToRoutes();
+    this.state = { status: "connecting" };
+    const attempt = ++this.attempt;
+    try {
+      await this.conn.setStrategy(strategy);
+    } catch (error) {
+      if (this.attempt === attempt) this.scheduleReconnect();
+      throw error;
+    }
+    if (this.attempt !== attempt) return;
+    for (const [route, sub] of this.subscribedRoutes) {
+      if (sub.state.status === "active") {
+        this.conn.post(new_MsgSubscribeToRoute(route), (response) => {
+          if (response.error) console.error(`Failed to resubscribe to route "${route}"`, response.error);
+        });
+      }
+    }
   }
 
   public close() {
+    if (this.state.status === "retrying") clearTimeout(this.state.timer);
+    this.state = { status: "closed" };
+    this.attempt++;
+    for (const [route, sub] of this.subscribedRoutes) {
+      if (sub.state.status !== "active") {
+        sub.state.reject(new Error("Client closed"));
+        this.subscribedRoutes.delete(route);
+      }
+    }
     this.conn.close();
   }
 
@@ -164,48 +181,46 @@ export class Client {
       broadcast: { action: "POST" | "DELETE" | "UPDATE"; data: Payload },
     ) => void,
   ): Promise<void> {
-    return new Promise(async (resolve, reject) => {
-      if (this.subscribedRoutes[route]) {
-        const errorMsg = `Route "${route}" already has a subscription`;
-        console.error(errorMsg);
-        reject(new Error(errorMsg));
-        return;
+    if (this.state.status === "closed") return Promise.reject(new Error("Client closed"));
+    if (this.subscribedRoutes.has(route)) {
+      return Promise.reject(new Error(`Route "${route}" already has a subscription`));
+    }
+    return new Promise((resolve, reject) => {
+      const sub: Subscription = { callback, state: { status: "waiting", resolve, reject } };
+      this.subscribedRoutes.set(route, sub);
+      if (this.isConnected()) this.subscribe(route, sub);
+    });
+  }
+
+  private subscribe(route: string, sub: Subscription) {
+    const state = sub.state;
+    if (state.status !== "waiting") return;
+    sub.state = { ...state, status: "subscribing" };
+    this.conn.post(new_MsgSubscribeToRoute(route), (response) => {
+      if (this.subscribedRoutes.get(route) !== sub) return;
+      if (response.error) {
+        this.subscribedRoutes.delete(route);
+        state.reject(new Error(`Failed to subscribe to route "${route}"`));
+      } else {
+        sub.state = { status: "active" };
+        state.resolve();
       }
-
-      this.subscribedRoutes[route] = callback;
-
-      // Wait until the connection is fully established before subscribing to a route
-      // otherwise the server will reject the subscription.
-      while (true) {
-        if (this.isFullyConnected) {
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-
-      this.conn.post(new_MsgSubscribeToRoute(route), (response) => {
-        if (response.error) {
-          const errorMsg = `Failed to subscribe to route "${route}"`;
-          console.error(errorMsg);
-          // Remove the subscription if the server rejects it
-          delete this.subscribedRoutes[route];
-          reject(new Error(errorMsg));
-        } else {
-          resolve();
-        }
-      });
     });
   }
 
   public off(route: string) {
+    const sub = this.subscribedRoutes.get(route);
+    this.subscribedRoutes.delete(route);
+    if (sub && sub.state.status !== "active") {
+      sub.state.reject(new Error(`Subscription to "${route}" cancelled`));
+      if (sub.state.status === "waiting") return;
+    }
     this.conn.post(new_MsgUnsubscribeFromRoute(route), (response) => {
       if (response.error) {
         console.error(`Failed to unsubscribe from route "${route}"`);
         return;
       }
     });
-
-    delete this.subscribedRoutes[route];
   }
 }
 

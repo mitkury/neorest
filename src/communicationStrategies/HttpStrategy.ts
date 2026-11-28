@@ -4,36 +4,39 @@ import { MsgWrapper } from "../types.ts";
 // @TODO: it probably should be 'HttpClientStrategy' 
 // where server http strategy will be different and will
 // involve listening for requests using an http server.
+type PollState =
+  | { status: "disconnected" }
+  | { status: "polling"; interval: ReturnType<typeof setInterval> };
+
 export class HttpStrategy implements CommunicationStrategy {
-  private connected = false;
+  private state: PollState = { status: "disconnected" };
   private messageCallback: ((message: MsgWrapper) => void) | null = null;
   private closeCallback: (() => void) | null = null;
   private openCallback: (() => void) | null = null;
-  private pollInterval: ReturnType<typeof setInterval> | null = null;
 
   constructor(private url: string) {}
 
   async connect(): Promise<void> {
-    this.connected = true;
-    this.pollForMessages();
+    if (this.state.status === "polling") return;
+    const interval = setInterval(() => this.poll(session), 1000);
+    const session = { status: "polling", interval } as const;
+    this.state = session;
     if (this.openCallback) {
       this.openCallback();
     }
   }
 
   disconnect(): void {
-    this.connected = false;
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-      this.pollInterval = null;
-    }
+    if (this.state.status === "disconnected") return;
+    clearInterval(this.state.interval);
+    this.state = { status: "disconnected" };
     if (this.closeCallback) {
       this.closeCallback();
     }
   }
 
   async send(message: MsgWrapper): Promise<void> {
-    if (!this.connected) {
+    if (!this.isConnected()) {
       throw new Error("HTTP connection is not established");
     }
 
@@ -59,26 +62,21 @@ export class HttpStrategy implements CommunicationStrategy {
   }
 
   isConnected(): boolean {
-    return this.connected;
+    return this.state.status === "polling";
   }
 
-  private pollForMessages(): void {
-    this.pollInterval = setInterval(async () => {
-      if (!this.connected) {
-        return;
+  private async poll(session: Extract<PollState, { status: "polling" }>): Promise<void> {
+    if (this.state !== session) return;
+    try {
+      const response = await fetch(this.url);
+      if (response.ok) {
+        const message = await response.json() as MsgWrapper;
+        if (this.state === session) this.messageCallback?.(message);
       }
-      try {
-        const response = await fetch(this.url);
-        if (response.ok) {
-          const message = await response.json() as MsgWrapper;
-          if (this.messageCallback) {
-            this.messageCallback(message);
-          }
-        }
-      } catch (error) {
-        console.error("Error polling for messages:", error);
-        this.disconnect();
-      }
-    }, 1000); // Poll every second
+    } catch (error) {
+      if (this.state !== session) return;
+      console.error("Error polling for messages:", error);
+      this.disconnect();
+    }
   }
 }

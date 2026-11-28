@@ -1,64 +1,82 @@
-import { CommunicationStrategy } from "./CommunicationStrategy.ts";
-import { MsgWrapper } from "../types.ts";
+import type { CommunicationStrategy } from "./CommunicationStrategy.ts";
+import type { MsgWrapper } from "../types.ts";
+
+type SocketState =
+  | { status: "disconnected" }
+  | { status: "connecting"; socket: WebSocket; ready: Promise<void>; reject: (error: unknown) => void }
+  | { status: "open"; socket: WebSocket };
 
 export class WebSocketStrategy implements CommunicationStrategy {
-  private socket: WebSocket | null = null;
-  private messageCallback: ((message: MsgWrapper) => void) | null = null;
-  private closeCallback: (() => void) | null = null;
-  private openCallback: (() => void) | null = null;
+  private state: SocketState = { status: "disconnected" };
+  private messageCallback?: (message: MsgWrapper) => void;
+  private closeCallback?: () => void;
+  private openCallback?: () => void;
 
   constructor(private url: string) {}
 
   async connect(): Promise<void> {
-    this.socket = new WebSocket(this.url);
-    return new Promise((resolve, reject) => {
-      this.socket!.onopen = () => resolve();
-      this.socket!.onerror = (error) => reject(error);
-    });
+    if (this.state.status === "open") return;
+    if (this.state.status === "connecting") return this.state.ready;
+
+    const socket = new WebSocket(this.url);
+    const { promise: ready, resolve, reject } = Promise.withResolvers<void>();
+    const attempt = { status: "connecting", socket, ready, reject } as const;
+    this.state = attempt;
+
+    socket.onopen = () => {
+      if (this.state !== attempt) return;
+      this.state = { status: "open", socket };
+      resolve();
+      this.openCallback?.();
+    };
+    socket.onerror = (error) => {
+      if (this.state === attempt) {
+        this.disconnect(error);
+      }
+    };
+    socket.onmessage = (event) => {
+      if (this.state.status === "open" && this.state.socket === socket) {
+        this.messageCallback?.(JSON.parse(event.data) as MsgWrapper);
+      }
+    };
+    socket.onclose = () => {
+      if (this.state.status === "disconnected" || this.state.socket !== socket) return;
+      if (this.state === attempt) reject(new Error("WebSocket closed before opening"));
+      this.state = { status: "disconnected" };
+      this.closeCallback?.();
+    };
+    return ready;
   }
 
-  disconnect(): void {
-    this.socket?.close();
-    this.socket = null;
+  disconnect(error: unknown = new Error("WebSocket disconnected before opening")): void {
+    const state = this.state;
+    if (state.status === "disconnected") return;
+    this.state = { status: "disconnected" };
+    if (state.status === "connecting") state.reject(error);
+    state.socket.close();
+    this.closeCallback?.();
   }
 
   send(message: MsgWrapper): void {
-    if (this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(message));
-    } else {
+    if (this.state.status !== "open" || this.state.socket.readyState !== WebSocket.OPEN) {
       throw new Error("WebSocket is not connected");
     }
+    this.state.socket.send(JSON.stringify(message));
   }
 
   onMessage(callback: (message: MsgWrapper) => void): void {
     this.messageCallback = callback;
-    if (this.socket) {
-      this.socket.onmessage = (event) => {
-        const message = JSON.parse(event.data) as MsgWrapper;
-        this.messageCallback!(message);
-      };
-    }
   }
 
   onClose(callback: () => void): void {
     this.closeCallback = callback;
-    if (this.socket) {
-      this.socket.onclose = () => {
-        if (this.closeCallback) this.closeCallback();
-      };
-    }
   }
 
   onOpen(callback: () => void): void {
     this.openCallback = callback;
-    if (this.socket) {
-      this.socket.onopen = () => {
-        if (this.openCallback) this.openCallback();
-      };
-    }
   }
 
   isConnected(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return this.state.status === "open" && this.state.socket.readyState === WebSocket.OPEN;
   }
 }

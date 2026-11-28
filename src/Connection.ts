@@ -13,6 +13,19 @@ type MessageResponsePair = {
   response: TrackedPromise<MsgResponse>;
 }
 
+type OpenTransport = {
+  status: "open";
+  resend: ReturnType<typeof setInterval>;
+  resetRate: ReturnType<typeof setInterval>;
+  heartbeat: ReturnType<typeof setInterval>;
+  pingId?: MsgID;
+};
+
+type TransportState =
+  | { status: "idle" | "closed" }
+  | OpenTransport
+  | { status: "grace"; timer: ReturnType<typeof setTimeout> };
+
 export class Connection {
   // Acks should be part of a strategy. E.g, we don't need acks in http.
   private static RESEND_NOT_ANSWERED_MESSAGES_AFTER_MS = 3000;
@@ -28,7 +41,8 @@ export class Connection {
   private messagesSentInASecond = 0;
   private header: Record<string, Payload> = {};
   private strategy: CommunicationStrategy;
-  private closingTimer: ReturnType<typeof setTimeout> | null = null;
+  private state: TransportState = { status: "idle" };
+  private generation = 0;
   
   onOpen = () => { };
   onDataSet: (data: [string, Payload]) => void = () => { };
@@ -56,25 +70,7 @@ export class Connection {
 
     this.setupStrategyHandlers();
 
-    setInterval(() => {
-      if (!this.strategy.isConnected()) {
-        return;
-      }
-
-      const now = Date.now();
-      for (let i = 0; i < this.messagesToAck.length; i++) {
-        const msg = this.messagesToAck[i];
-        if (now - msg.sentAt > Connection.RESEND_NOT_ANSWERED_MESSAGES_AFTER_MS) {
-          this.sendWrappedMsg(msg.wrappedMsg, i);
-        }
-      }
-    }, 10);
-
-    setInterval(() => {
-      this.messagesSentInASecond = 0;
-    }, 1000);
-
-    this.pingPong();
+    if (strategy.isConnected()) this.transportOpened();
   }
 
   public getSecret(): ConnectionSecret {
@@ -82,44 +78,93 @@ export class Connection {
   }
 
   public async connect(): Promise<void> {
+    if (this.state.status === "closed" || this.state.status === "grace") {
+      this.releaseTransport();
+      this.setupStrategyHandlers();
+    }
+    const generation = this.generation;
     await this.strategy.connect();
-    this.onOpen();
+    if (this.generation === generation && this.strategy.isConnected()) this.transportOpened();
   }
 
   public close() {
-    this.clearClosingTimer();
+    if (this.state.status === "closed") return;
+    this.generation++;
     this.strategy.disconnect();
-  }
-
-  private async pingPong() {
-    while (true) {
-      if (!this.strategy.isConnected()) {
-        // Just wait for a bit and check again. Not too often to not be wasteful.
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        continue;
-      }
-
-      const pongReceived = await this.sendPingWaitForPong();
-
-      if (!pongReceived) {
-        console.error("Pong not received. Closing the connection.");
-        this.close();
-      }
+    if (this.state.status === "grace") {
+      clearTimeout(this.state.timer);
+      this.finishClose();
+    } else {
+      this.transportClosed();
     }
   }
 
-  private async sendPingWaitForPong(): Promise<boolean> {
-    const msgId = this.postAndExpectResponse(pingMsg);
-    let pongReceived = false;
-    this.callbacks.set(msgId, (response: RouteResponse) => {
-      if (!response.error) {
-        pongReceived = true;
-      }
+  private transportOpened() {
+    if (this.state.status === "open") return;
+    this.releaseTransport();
+    const state: OpenTransport = {
+      status: "open",
+      resend: setInterval(() => {
+        if (!this.strategy.isConnected()) return;
+        const now = Date.now();
+        this.messagesToAck.forEach((msg, index) => {
+          if (now - msg.sentAt > Connection.RESEND_NOT_ANSWERED_MESSAGES_AFTER_MS) {
+            this.sendWrappedMsg(msg.wrappedMsg, index);
+          }
+        });
+      }, 10),
+      resetRate: setInterval(() => { this.messagesSentInASecond = 0; }, 1000),
+      heartbeat: setInterval(() => this.checkHeartbeat(state), 5000),
+    };
+    this.state = state;
+    this.checkHeartbeat(state);
+    this.onOpen();
+  }
+
+  private checkHeartbeat(state: OpenTransport) {
+    if (this.state !== state || !this.strategy.isConnected()) return;
+    if (state.pingId !== undefined) {
+      console.error("Pong not received. Closing the connection.");
+      this.close();
+      return;
+    }
+    const id = this.postAndExpectResponse(pingMsg);
+    state.pingId = id;
+    this.callbacks.set(id, (response) => {
+      if (!response.error) state.pingId = undefined;
     });
+  }
 
-    await new Promise((resolve) => setTimeout(resolve, 5000));
+  private releaseTransport() {
+    const state = this.state;
+    this.state = { status: "idle" };
+    if (state.status === "grace") clearTimeout(state.timer);
+    if (state.status !== "open") return;
+    clearInterval(state.resend);
+    clearInterval(state.resetRate);
+    clearInterval(state.heartbeat);
+    this.messagesSentInASecond = 0;
+    if (state.pingId !== undefined) {
+      this.callbacks.delete(state.pingId);
+      this.removeMessageToAck(state.pingId);
+    }
+  }
 
-    return pongReceived;
+  private transportClosed() {
+    if (this.state.status === "closed" || this.state.status === "grace") return;
+    this.releaseTransport();
+    if (this.isClient) {
+      this.finishClose();
+    } else {
+      const timer = setTimeout(() => this.finishClose(), Connection.CLOSE_ON_SERVER_AFTER_MS);
+      this.state = { status: "grace", timer };
+    }
+  }
+
+  private finishClose() {
+    this.generation++;
+    this.state = { status: "closed" };
+    this.onClose();
   }
 
   public post(msg: MsgType, callback?: (response: RouteResponse) => void) {
@@ -194,7 +239,9 @@ export class Connection {
    * @param msgOrPromise 
    */
   private async postAndForget(msgOrPromise: MsgType | Promise<MsgType>) {
+    const session = this.state;
     const msg = await msgOrPromise;
+    if (this.state !== session || session.status !== "open") return;
 
     const wrappedMsg = new_SendAndForgetMsgWrapper(msg);
 
@@ -403,11 +450,14 @@ export class Connection {
    * @param newStrategy The new communication strategy to use
    */
   public async setStrategy(newStrategy: CommunicationStrategy): Promise<void> {
-    this.close();
+    const previous = this.strategy;
+    this.generation++;
+    this.releaseTransport();
+    previous.disconnect();
     this.strategy = newStrategy;
-    this.setupStrategyHandlers();
+    const generation = this.setupStrategyHandlers();
     await this.connect();
-    this.sendMessagesFromLaterList();
+    if (this.generation === generation && newStrategy.isConnected()) this.sendMessagesFromLaterList();
   }
 
   /**
@@ -425,30 +475,16 @@ export class Connection {
   }
 
   private setupStrategyHandlers() {
-    this.strategy.onMessage(this.handleSocketEvent.bind(this));
-    
+    const generation = ++this.generation;
+    this.strategy.onMessage((message) => {
+      if (this.generation === generation && this.state.status === "open") this.handleSocketEvent(message);
+    });
     this.strategy.onClose(() => {
-      if (this.isClient) {
-        this.onClose();
-        return;
-      }
-
-      this.clearClosingTimer();
-      this.closingTimer = setTimeout(() => {
-        this.onClose();
-      }, Connection.CLOSE_ON_SERVER_AFTER_MS);
+      if (this.generation === generation) this.transportClosed();
     });
-
     this.strategy.onOpen(() => {
-      this.clearClosingTimer();
-      this.onOpen();
+      if (this.generation === generation) this.transportOpened();
     });
-  }
-
-  private clearClosingTimer() {
-    if (this.closingTimer) {
-      clearTimeout(this.closingTimer);
-      this.closingTimer = null;
-    }
+    return generation;
   }
 }
