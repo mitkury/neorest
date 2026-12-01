@@ -3,6 +3,7 @@ import type { MsgWrapper } from "../types.ts";
 
 type PollSession = {
   controller: AbortController;
+  writes: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -16,7 +17,7 @@ export class HttpStrategy implements CommunicationStrategy {
 
   async connect(): Promise<void> {
     if (this.session) return;
-    const session: PollSession = { controller: new AbortController() };
+    const session: PollSession = { controller: new AbortController(), writes: Promise.resolve() };
     this.session = session;
     this.schedulePoll(session);
     this.openCallback?.();
@@ -34,7 +35,8 @@ export class HttpStrategy implements CommunicationStrategy {
   async send(message: MsgWrapper): Promise<void> {
     const session = this.session;
     if (!session) throw new Error("HTTP connection is not established");
-    try {
+    const write = session.writes.then(async () => {
+      session.controller.signal.throwIfAborted();
       const response = await fetch(this.url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -43,10 +45,9 @@ export class HttpStrategy implements CommunicationStrategy {
       });
       await response.body?.cancel();
       if (!response.ok) throw new Error(`HTTP send failed with status ${response.status}`);
-    } catch (error) {
-      this.transportFailed(session, error);
-      throw error;
-    }
+    });
+    session.writes = write.catch(error => this.transportFailed(session, error));
+    return write;
   }
 
   onMessage(callback: (message: MsgWrapper) => void): void {

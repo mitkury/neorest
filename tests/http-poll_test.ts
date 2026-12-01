@@ -60,3 +60,27 @@ Deno.test("a slow poll stays single-flight and disconnect aborts it", async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+Deno.test("HTTP waits for an earlier write before sending the next one", async () => {
+  const strategy = new HttpStrategy("https://unused.invalid");
+  const originalFetch = globalThis.fetch;
+  const firstResponse = Promise.withResolvers<Response>();
+  const sent: number[] = [];
+  globalThis.fetch = (_url, options) => {
+    sent.push(JSON.parse(String(options?.body)).id);
+    return sent.length === 1 ? firstResponse.promise : Promise.resolve(new Response());
+  };
+  try {
+    await strategy.connect();
+    const first = strategy.send({ id: 1, msg: { type: "route" } });
+    const next = strategy.send({ id: 2, msg: { type: "route" } });
+    await Promise.resolve();
+    if (sent.join() !== "1") throw new Error(`Concurrent writes: ${sent}`);
+    firstResponse.resolve(new Response());
+    await Promise.all([first, next]);
+    if (sent.join() !== "1,2") throw new Error(`Unexpected write order: ${sent}`);
+  } finally {
+    strategy.disconnect();
+    globalThis.fetch = originalFetch;
+  }
+});
