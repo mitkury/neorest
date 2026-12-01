@@ -11,7 +11,7 @@ import {
 } from "./types.ts";
 
 type ClientState =
-  | { status: "idle" | "connecting" | "connected" | "closed" }
+  | { status: "connecting" | "connected" | "closed" }
   | { status: "retrying"; timer: ReturnType<typeof setTimeout> };
 
 type Subscription = {
@@ -23,21 +23,20 @@ type Subscription = {
 
 export class Client {
   private conn: Connection;
-  private state: ClientState = { status: "idle" };
+  private state: ClientState = { status: "connecting" };
   private url: string;
   private subscribedRoutes = new Map<string, Subscription>();
   private attempt = 0;
 
   constructor(url?: string, strategyType: 'websocket' | 'http' = 'websocket') {
-    if (url) {
-      this.url = url;
-      const strategy = this.createStrategy(strategyType, url);
-      this.conn = Connection.newClient(strategy);
-    } else {
-      throw new Error("URL is required to create a client connection");
-    }
-
+    if (!url) throw new Error("URL is required to create a client connection");
+    this.url = url;
+    this.conn = Connection.newClient(this.createStrategy(strategyType, url));
     this.setupConnectionHandlers();
+    const attempt = this.attempt;
+    void this.conn.connect().catch(() => {
+      if (this.attempt === attempt) this.scheduleReconnect();
+    });
   }
 
   private createStrategy(type: 'websocket' | 'http', url: string): CommunicationStrategy {
@@ -65,7 +64,13 @@ export class Client {
       console.log("Connected to a server");
       this.state = { status: "connected" };
       for (const [route, sub] of this.subscribedRoutes) {
-        if (sub.state.status === "waiting") this.subscribe(route, sub);
+        if (sub.state.status === "waiting") {
+          this.subscribe(route, sub);
+        } else if (sub.state.status === "active") {
+          this.conn.post(new_MsgSubscribeToRoute(route), (response) => {
+            if (response.error) console.error(`Failed to resubscribe to route "${route}"`, response.error);
+          });
+        }
       }
     };
 
@@ -98,25 +103,24 @@ export class Client {
   }
 
   public async setUrl(url: string, strategyType?: 'websocket' | 'http'): Promise<void> {
-    const urlWithSecret = Client.getUrlWithSecret(url, this.conn.getSecret());
-    const strategy = this.createStrategy(strategyType ?? this.conn.getStrategyType(), urlWithSecret);
+    const sameOrigin = new URL(url).origin === new URL(this.url).origin;
+    const destination = sameOrigin ? Client.getUrlWithSecret(url, this.conn.getSecret()) : url;
+    const strategy = this.createStrategy(strategyType ?? this.conn.getStrategyType(), destination);
+    if (!sameOrigin) {
+      this.close();
+      this.conn = Connection.newClient(strategy);
+      this.setupConnectionHandlers();
+    }
     if (this.state.status === "retrying") clearTimeout(this.state.timer);
     this.url = url;
     this.state = { status: "connecting" };
     const attempt = ++this.attempt;
     try {
-      await this.conn.setStrategy(strategy);
+      if (sameOrigin) await this.conn.setStrategy(strategy);
+      else await this.conn.connect();
     } catch (error) {
       if (this.attempt === attempt) this.scheduleReconnect();
       throw error;
-    }
-    if (this.attempt !== attempt) return;
-    for (const [route, sub] of this.subscribedRoutes) {
-      if (sub.state.status === "active") {
-        this.conn.post(new_MsgSubscribeToRoute(route), (response) => {
-          if (response.error) console.error(`Failed to resubscribe to route "${route}"`, response.error);
-        });
-      }
     }
   }
 
@@ -124,12 +128,12 @@ export class Client {
     if (this.state.status === "retrying") clearTimeout(this.state.timer);
     this.state = { status: "closed" };
     this.attempt++;
-    for (const [route, sub] of this.subscribedRoutes) {
+    for (const sub of this.subscribedRoutes.values()) {
       if (sub.state.status !== "active") {
         sub.state.reject(new Error("Client closed"));
-        this.subscribedRoutes.delete(route);
       }
     }
+    this.subscribedRoutes.clear();
     this.conn.close();
   }
 
@@ -166,13 +170,8 @@ export class Client {
       throw new Error(`Route "${route}" contains invalid characters. Only alphanumeric characters, forward slashes, dashes and underscores are allowed.`);
     }
 
-    // Here we return a promise that resolves when the server responds.
-    // When the server responds, the callback is called from Connection's `handleResponse` method.
-    return new Promise((resolve, _) => {
-      this.conn.sendToRoute(route, verb, payload, headers, (response: RouteResponse) => {
-        resolve(response);
-      });
-    });
+    if (this.state.status === "closed") return Promise.resolve({ data: "", error: "Client closed" });
+    return new Promise(resolve => this.conn.sendToRoute(route, verb, payload, headers, resolve));
   }
 
   public on(

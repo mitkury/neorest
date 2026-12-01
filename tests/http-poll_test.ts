@@ -34,3 +34,29 @@ for (const result of ["message", "failure"]) {
     }
   });
 }
+
+Deno.test("a slow poll stays single-flight and disconnect aborts it", async () => {
+  const strategy = new HttpStrategy("https://unused.invalid");
+  const originalFetch = globalThis.fetch;
+  const started = Promise.withResolvers<AbortSignal>();
+  let requests = 0;
+  globalThis.fetch = (_url, options) => {
+    requests++;
+    const signal = options!.signal!;
+    started.resolve(signal);
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+  try {
+    await strategy.connect();
+    const signal = await started.promise;
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    if (requests !== 1) throw new Error(`Started ${requests} overlapping polls`);
+    strategy.disconnect();
+    if (!signal.aborted) throw new Error("Poll survived disconnect");
+  } finally {
+    strategy.disconnect();
+    globalThis.fetch = originalFetch;
+  }
+});

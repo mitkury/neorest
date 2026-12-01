@@ -6,7 +6,17 @@ The npm package contains a placeholder. The prototype lives in `src/`, and
 the router's transport integration is still in progress. The
 [architecture spec](docs/architecture-spec.md) describes the planned design.
 
-To type-check the client prototype with Deno, run `deno check src/Client.ts`.
+Run the client checks with Deno:
+
+```sh
+deno check src/Client.ts
+deno test tests/*_test.ts
+```
+
+Creating a client starts the connection. Subscriptions wait for the server's
+handshake acknowledgement. A reconnect to the same origin retries outstanding
+requests in order. Changing origin starts a fresh session and clears previous
+subscriptions. Call `close()` to cancel reconnects and settle pending requests.
 
 ## Why?
 

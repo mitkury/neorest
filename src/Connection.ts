@@ -1,24 +1,19 @@
 import newConnectionSecret from "./helpers/newConnectionSecret.ts";
 import {
   DATA_SET, RESPONSE, ROUTE_MESSAGE,
-  MsgDataSet, MsgType, MsgWrapper, SentMessages, MsgResponse, Payload, new_MsgWrapper, new_MsgRoute, MsgID, RouteResponse, new_RouteResponse, msg_ConnDataSet, MsgRoute, ConnectionSecret, MsgSubscribeToRoute, ON_ROUTE, MsgUnsubscribeFromRoute, OFF_ROUTE, pingMsg, PING, new_MsgResponseWithCode, new_MsgResponseOK, new_MsgGenericError, RouteVerb, new_RouteResponseError, new_SendAndForgetMsgWrapper,
+  MsgDataSet, MsgType, MsgWrapper, MsgResponse, Payload, new_MsgWrapper, new_MsgRoute, MsgID, RouteResponse, new_RouteResponse, msg_ConnDataSet, MsgRoute, ConnectionSecret, MsgSubscribeToRoute, ON_ROUTE, MsgUnsubscribeFromRoute, OFF_ROUTE, pingMsg, PING, new_MsgResponseWithCode, new_MsgResponseOK, new_MsgGenericError, RouteVerb, new_RouteResponseError, new_SendAndForgetMsgWrapper,
 } from "./types.ts";
 import { TrackedPromise } from "./helpers/trackedPromise.ts";
 import { CommunicationStrategy } from "./communicationStrategies/CommunicationStrategy.ts";
 import { WebSocketStrategy } from "./communicationStrategies/WebSocketStrategy.ts";
 import { HttpStrategy } from "./communicationStrategies/HttpStrategy.ts";
 
-type MessageResponsePair = {
-  wrapper: MsgWrapper;
-  response: TrackedPromise<MsgResponse>;
-}
-
 type OpenTransport = {
   status: "open";
   resend: ReturnType<typeof setInterval>;
-  resetRate: ReturnType<typeof setInterval>;
   heartbeat: ReturnType<typeof setInterval>;
   pingId?: MsgID;
+  handshakeId?: MsgID;
 };
 
 type TransportState =
@@ -34,10 +29,13 @@ export class Connection {
 
   private nextMsgId: MsgID = 0;
   private isClient = false;
-  private messagesToAck: SentMessages[] = [];
-  private receivedMessages: MessageResponsePair[] = [];
-  private messagesToSendAfterReconnect: MsgWrapper[] = [];
-  private callbacks: Map<MsgID, (response: RouteResponse) => void> = new Map();
+  private pending = new Map<MsgID, {
+    message: MsgWrapper;
+    sentAt: number;
+    callback?: (response: RouteResponse) => void;
+  }>();
+  private receivedMessages = new Map<MsgID, TrackedPromise<MsgResponse>>();
+  private rateWindowStarted = 0;
   private messagesSentInASecond = 0;
   private header: Record<string, Payload> = {};
   private strategy: CommunicationStrategy;
@@ -88,15 +86,22 @@ export class Connection {
   }
 
   public close() {
-    if (this.state.status === "closed") return;
+    if (this.state.status !== "closed") {
+      this.generation++;
+      this.strategy.disconnect();
+      this.releaseTransport();
+      this.finishClose();
+    }
+    const pending = [...this.pending.values()];
+    this.pending.clear();
+    this.receivedMessages.clear();
+    for (const request of pending) request.callback?.(new_RouteResponseError("Connection closed"));
+  }
+
+  private disconnectTransport() {
     this.generation++;
     this.strategy.disconnect();
-    if (this.state.status === "grace") {
-      clearTimeout(this.state.timer);
-      this.finishClose();
-    } else {
-      this.transportClosed();
-    }
+    this.transportClosed();
   }
 
   private transportOpened() {
@@ -107,31 +112,44 @@ export class Connection {
       resend: setInterval(() => {
         if (!this.strategy.isConnected()) return;
         const now = Date.now();
-        this.messagesToAck.forEach((msg, index) => {
-          if (now - msg.sentAt > Connection.RESEND_NOT_ANSWERED_MESSAGES_AFTER_MS) {
-            this.sendWrappedMsg(msg.wrappedMsg, index);
+        for (const request of this.pending.values()) {
+          if (now - request.sentAt >= Connection.RESEND_NOT_ANSWERED_MESSAGES_AFTER_MS) {
+            this.sendWrappedMsg(request.message);
           }
-        });
-      }, 10),
-      resetRate: setInterval(() => { this.messagesSentInASecond = 0; }, 1000),
+        }
+      }, 250),
       heartbeat: setInterval(() => this.checkHeartbeat(state), 5000),
     };
     this.state = state;
+    const queued = [...this.pending.values()];
     this.checkHeartbeat(state);
-    this.onOpen();
+    if (this.state !== state) return;
+    if (this.isClient) {
+      const secret = this.getSecret();
+      state.handshakeId = this.nextMsgId;
+      this.post(msg_ConnDataSet("secret", secret), (reply) => {
+        if (this.state !== state) return;
+        if (reply.error || !Array.isArray(reply.data) || reply.data[0] !== "secret" || reply.data[1] !== secret) {
+          this.disconnectTransport();
+          return;
+        }
+        this.onClientConnect();
+      });
+    }
+    for (const request of queued) this.sendWrappedMsg(request.message);
+    if (this.state === state) this.onOpen();
   }
 
   private checkHeartbeat(state: OpenTransport) {
     if (this.state !== state || !this.strategy.isConnected()) return;
-    if (state.pingId !== undefined) {
+    if (state.pingId !== undefined && this.pending.has(state.pingId)) {
       console.error("Pong not received. Closing the connection.");
-      this.close();
+      this.disconnectTransport();
       return;
     }
-    const id = this.postAndExpectResponse(pingMsg);
-    state.pingId = id;
-    this.callbacks.set(id, (response) => {
-      if (!response.error) state.pingId = undefined;
+    state.pingId = this.nextMsgId;
+    this.post(pingMsg, (response) => {
+      if (response.error && this.state === state) this.disconnectTransport();
     });
   }
 
@@ -141,12 +159,11 @@ export class Connection {
     if (state.status === "grace") clearTimeout(state.timer);
     if (state.status !== "open") return;
     clearInterval(state.resend);
-    clearInterval(state.resetRate);
     clearInterval(state.heartbeat);
-    this.messagesSentInASecond = 0;
-    if (state.pingId !== undefined) {
-      this.callbacks.delete(state.pingId);
-      this.removeMessageToAck(state.pingId);
+    for (const id of [state.pingId, state.handshakeId]) {
+      if (id !== undefined) {
+        this.pending.delete(id);
+      }
     }
   }
 
@@ -167,27 +184,18 @@ export class Connection {
     this.onClose();
   }
 
-  public post(msg: MsgType, callback?: (response: RouteResponse) => void) {
-    const msgId = this.postAndExpectResponse(msg);
-    if (callback) {
-      this.callbacks.set(msgId, callback);
-    }
-  }
-
   public sendToRoute(route: string, verb: RouteVerb, payload: Payload, headers?: Record<string, string>, callback?: (response: RouteResponse) => void) {
-    if (this.messagesSentInASecond > Connection.SEND_LIMIT_PER_SEC) {
-      callback?.(new_MsgResponseWithCode(-1, 429, `Rate limit of ${Connection.SEND_LIMIT_PER_SEC} messages per second exceeded`));
+    const now = performance.now();
+    if (now - this.rateWindowStarted >= 1000) {
+      this.rateWindowStarted = now;
+      this.messagesSentInASecond = 0;
     }
-
-    const msg = new_MsgRoute(route, verb, payload ? payload : "", headers);
-    const msgId = this.postAndExpectResponse(msg);
+    if (this.messagesSentInASecond >= Connection.SEND_LIMIT_PER_SEC) {
+      callback?.(new_RouteResponseError(`Rate limit of ${Connection.SEND_LIMIT_PER_SEC} messages per second exceeded`));
+      return;
+    }
     this.messagesSentInASecond++;
-
-    if (callback) {
-      // *Here we save the callback* to call it when the server responds. 
-      // It's called from `handleResponse` method.
-      this.callbacks.set(msgId, callback);
-    }
+    this.post(new_MsgRoute(route, verb, payload === undefined ? "" : payload, headers), callback);
   }
 
   public sendToRouteAndForget(route: string, verb: RouteVerb, payload: Payload, headers?: Record<string, string>) {
@@ -195,41 +203,12 @@ export class Connection {
     this.postAndForget(msg);
   }
 
-  private sendMessagesFromLaterList() {
-    for (const msg of this.messagesToSendAfterReconnect) {
-      this.sendWrappedMsg(msg);
-    }
-
-    this.messagesToSendAfterReconnect = [];
-  }
-
-  /**
-   * Send a message and expect a response (acknowledge).
-   * @param msg 
-   * @returns 
-   */
-  private postAndExpectResponse(msg: MsgType): MsgID {
-    if (msg.type === RESPONSE) {
-      // We should never expect a response (ack) to a response message.
-      // That would result in an infinite loop of responses.
-      // Let's throw an error to make sure we don't call it by mistake.
-      throw new Error("Can't send a response that expects an acknowledge");
-    }
-
+  public post(msg: MsgType, callback?: (response: RouteResponse) => void) {
+    if (msg.type === RESPONSE) throw new Error("Responses cannot require an acknowledgement");
     const id = this.nextMsgId++;
     const wrappedMsg = new_MsgWrapper(id, msg);
-
-    if (this.strategy.isConnected()) {
-      try {
-        this.sendWrappedMsg(wrappedMsg);
-      } catch (e) {
-        console.error("Error sending message", e);
-      }
-    } else {
-      this.messagesToSendAfterReconnect.push(wrappedMsg);
-    }
-
-    return id;
+    this.pending.set(id, { message: wrappedMsg, sentAt: 0, callback });
+    if (this.strategy.isConnected()) this.sendWrappedMsg(wrappedMsg);
   }
 
   /**
@@ -243,63 +222,25 @@ export class Connection {
     const msg = await msgOrPromise;
     if (this.state !== session || session.status !== "open") return;
 
-    const wrappedMsg = new_SendAndForgetMsgWrapper(msg);
+    if (this.strategy.isConnected()) this.sendWrappedMsg(new_SendAndForgetMsgWrapper(msg));
+  }
 
-    // We drop 'post and forget' messages if the socket is not open.
-    if (this.strategy.isConnected()) {
-      try {
-        this.sendWrappedMsg(wrappedMsg);
-      } catch (e) {
-        console.error("Error sending message", e);
-      }
+  private sendWrappedMsg(message: MsgWrapper) {
+    if (this.state.status !== "open" || !this.strategy.isConnected()) return;
+    const request = this.pending.get(message.id);
+    if (request) request.sentAt = Date.now();
+    const session = this.state;
+    const failed = (error: unknown) => {
+      if (this.state !== session) return;
+      console.error("Error sending message", error);
+      this.disconnectTransport();
+    };
+    try {
+      const sent = this.strategy.send(message);
+      if (sent) sent.catch(failed);
+    } catch (error) {
+      failed(error);
     }
-  }
-
-  private static messageNeedsAck(wrappedMsg: MsgWrapper): boolean {
-    return wrappedMsg.id !== -1 && wrappedMsg.msg.type !== RESPONSE;
-  }
-
-  private sendWrappedMsg(wrappedMsg: MsgWrapper, sentIdx = -1) {
-    if (Connection.messageNeedsAck(wrappedMsg)) {
-      let targetIndex = sentIdx;
-      if (sentIdx === -1) {
-        // Add or update the message in the list of messages to acknowledge. 
-        // Those messages expect to get a response.
-        for (let i = this.messagesToAck.length - 1; i >= 0; i--) {
-          if (this.messagesToAck[i].wrappedMsg.id === wrappedMsg.id) {
-            targetIndex = i;
-            break;
-          }
-        }
-      }
-
-      if (targetIndex === -1) {
-        this.messagesToAck.push({
-          wrappedMsg,
-          sentAt: Date.now(),
-          sentAmount: 1
-        });
-      } else {
-        this.messagesToAck[targetIndex].sentAmount++;
-        this.messagesToAck[targetIndex].sentAt = Date.now();
-      }
-    }
-
-    this.strategy.send(wrappedMsg);
-  }
-
-  private handleSocketEvent(wrapper: MsgWrapper) {
-    this.handleMessage(wrapper);
-  }
-
-  private getReceivedPairById(id: MsgID): MessageResponsePair | null {
-    for (let i = this.receivedMessages.length - 1; i >= 0; i--) {
-      if (this.receivedMessages[i].wrapper.id === id) {
-        return this.receivedMessages[i];
-      }
-    }
-
-    return null;
   }
 
   private handleMessage(wrapper: MsgWrapper) {
@@ -309,14 +250,14 @@ export class Connection {
     const needsResponse = id !== -1;
     const msg = wrapper.msg;
 
-    const alreadyReceived = needsResponse ? this.getReceivedPairById(id) : null;
+    const alreadyReceived = needsResponse ? this.receivedMessages.get(id) : null;
     if (alreadyReceived) {
 
-      if (alreadyReceived.response.isPending) {
+      if (alreadyReceived.isPending) {
         console.log("Message is being processed");
         this.postAndForget(new_MsgResponseWithCode(id, 202, "Message is being processed"));
       } else {
-        this.postAndForget(alreadyReceived.response.getOriginal());
+        this.postAndForget(alreadyReceived.getOriginal());
       }
 
       // No need for further handling of that message. We already did that before.
@@ -355,26 +296,15 @@ export class Connection {
           throw new Error("Unknown message type");
       }
 
-      if (needsResponse) {
-        if (!response) {
-          response = new_MsgGenericError(id, "No response");
-        }
-
-        this.postAndForget(response);
-      }
-    } catch (e) {
-      if (needsResponse) {
-        console.error("Error handling message", e);
-        this.postAndForget(new_MsgGenericError(id, "Error handling message"));
-      }
+    } catch (error) {
+      console.error("Error handling message", error);
+      response = new_MsgGenericError(id, "Error handling message");
     }
 
     if (needsResponse) {
-      if (response === null) {
-        response = new_MsgGenericError(id, "No response");
-      }
-
-      this.receivedMessages.push({ wrapper, response: new TrackedPromise(response) });
+      const reply = response ?? new_MsgGenericError(id, "No response");
+      if (msg.type !== PING) this.receivedMessages.set(id, new TrackedPromise(reply));
+      this.postAndForget(reply);
     }
   }
 
@@ -400,13 +330,9 @@ export class Connection {
       response = new_RouteResponseError(msg.data as string);
     }
 
-    const callback = this.callbacks.get(msgId);
-    if (callback) {
-      callback(response);
-      this.callbacks.delete(msgId);
-    }
-
-    this.removeMessageToAck(msgId);
+    const request = this.pending.get(msgId);
+    this.pending.delete(msgId);
+    request?.callback?.(response);
   }
 
   private handleRouteSubscription(msgId: number, msg: MsgSubscribeToRoute): MsgResponse {
@@ -422,25 +348,13 @@ export class Connection {
   }
 
   private async handleRouteMessage(msgId: number, msg: MsgRoute): Promise<MsgResponse> {
-    const resp = await this.onRouteMessage(msgId, msg);
-
-    if (!resp) {
-      return new_MsgResponseOK(msgId);
-    } else {
-      if (!resp.error) {
-        return new_MsgResponseOK(msgId, resp.data);
-      } else {
-        return new_MsgResponseWithCode(msgId, 400, resp.error);
-      }
-    }
-  }
-
-  private removeMessageToAck(id: MsgID) {
-    for (let i = this.messagesToAck.length - 1; i >= 0; i--) {
-      if (this.messagesToAck[i].wrappedMsg.id === id) {
-        this.messagesToAck.splice(i, 1);
-        return;
-      }
+    try {
+      const response = await this.onRouteMessage(msgId, msg);
+      if (response?.error) return new_MsgResponseWithCode(msgId, 400, response.error);
+      return new_MsgResponseOK(msgId, response?.data);
+    } catch (error) {
+      console.error("Route handler failed", error);
+      return new_MsgGenericError(msgId, "Error handling message");
     }
   }
 
@@ -455,9 +369,8 @@ export class Connection {
     this.releaseTransport();
     previous.disconnect();
     this.strategy = newStrategy;
-    const generation = this.setupStrategyHandlers();
+    this.setupStrategyHandlers();
     await this.connect();
-    if (this.generation === generation && newStrategy.isConnected()) this.sendMessagesFromLaterList();
   }
 
   /**
@@ -477,7 +390,7 @@ export class Connection {
   private setupStrategyHandlers() {
     const generation = ++this.generation;
     this.strategy.onMessage((message) => {
-      if (this.generation === generation && this.state.status === "open") this.handleSocketEvent(message);
+      if (this.generation === generation && this.state.status === "open") this.handleMessage(message);
     });
     this.strategy.onClose(() => {
       if (this.generation === generation) this.transportClosed();
