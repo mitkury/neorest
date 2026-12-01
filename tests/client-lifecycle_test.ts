@@ -329,3 +329,39 @@ Deno.test("a rejected route handler returns the same error on retry without runn
     mock.restore();
   }
 });
+
+Deno.test("replaying an in-flight request receives its result on the replacement transport", async () => {
+  const mock = sockets();
+  const connection = Connection.newServer(new WebSocketStrategy("ws://one.invalid"), () => {});
+  const completion = Promise.withResolvers<void>();
+  let calls = 0;
+  connection.onRouteMessage = async () => {
+    calls++;
+    await completion.promise;
+    return new_RouteResponse("saved");
+  };
+  const request = JSON.stringify(new_MsgWrapper(42, new_MsgRoute("/items", "POST", "item")));
+  try {
+    const opening = connection.connect();
+    const first = mock.instances[0];
+    first.open();
+    await opening;
+    first.onmessage?.({ data: request });
+    const reopening = connection.setStrategy(new WebSocketStrategy("ws://one.invalid"));
+    const second = mock.instances[1];
+    second.open();
+    await reopening;
+    second.onmessage?.({ data: request });
+    second.onmessage?.({ data: request });
+    completion.resolve();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const replies = second.sent.map(raw => JSON.parse(raw).msg).filter(msg => msg.target === 42);
+    equal(replies.filter(msg => msg.status === 200).length, 1);
+    equal(replies.find(msg => msg.status === 200).data, "saved");
+    equal(calls, 1);
+  } finally {
+    completion.resolve();
+    connection.close();
+    mock.restore();
+  }
+});

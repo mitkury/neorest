@@ -3,7 +3,6 @@ import {
   DATA_SET, RESPONSE, ROUTE_MESSAGE,
   MsgDataSet, MsgType, MsgWrapper, MsgResponse, Payload, new_MsgWrapper, new_MsgRoute, MsgID, RouteResponse, new_RouteResponse, msg_ConnDataSet, MsgRoute, ConnectionSecret, MsgSubscribeToRoute, ON_ROUTE, MsgUnsubscribeFromRoute, OFF_ROUTE, pingMsg, PING, new_MsgResponseWithCode, new_MsgResponseOK, new_MsgGenericError, RouteVerb, new_RouteResponseError, new_SendAndForgetMsgWrapper,
 } from "./types.ts";
-import { TrackedPromise } from "./helpers/trackedPromise.ts";
 import { CommunicationStrategy } from "./communicationStrategies/CommunicationStrategy.ts";
 import { WebSocketStrategy } from "./communicationStrategies/WebSocketStrategy.ts";
 import { HttpStrategy } from "./communicationStrategies/HttpStrategy.ts";
@@ -14,6 +13,7 @@ type OpenTransport = {
   heartbeat: ReturnType<typeof setInterval>;
   pingId?: MsgID;
   handshakeId?: MsgID;
+  replying: Set<MsgID>;
 };
 
 type TransportState =
@@ -34,7 +34,7 @@ export class Connection {
     sentAt: number;
     callback?: (response: RouteResponse) => void;
   }>();
-  private receivedMessages = new Map<MsgID, TrackedPromise<MsgResponse>>();
+  private receivedMessages = new Map<MsgID, MsgResponse | Promise<MsgResponse>>();
   private rateWindowStarted = 0;
   private messagesSentInASecond = 0;
   private header: Record<string, Payload> = Object.create(null);
@@ -109,6 +109,7 @@ export class Connection {
     this.releaseTransport();
     const state: OpenTransport = {
       status: "open",
+      replying: new Set(),
       resend: setInterval(() => {
         if (!this.strategy.isConnected()) return;
         const now = Date.now();
@@ -252,15 +253,7 @@ export class Connection {
 
     const alreadyReceived = needsResponse ? this.receivedMessages.get(id) : null;
     if (alreadyReceived) {
-
-      if (alreadyReceived.isPending) {
-        console.log("Message is being processed");
-        this.postAndForget(new_MsgResponseWithCode(id, 202, "Message is being processed"));
-      } else {
-        this.postAndForget(alreadyReceived.getOriginal());
-      }
-
-      // No need for further handling of that message. We already did that before.
+      void this.sendReply(id, alreadyReceived);
       return;
     }
 
@@ -303,8 +296,23 @@ export class Connection {
 
     if (needsResponse) {
       const reply = response ?? new_MsgGenericError(id, "No response");
-      if (msg.type !== PING) this.receivedMessages.set(id, new TrackedPromise(reply));
-      this.postAndForget(reply);
+      if (msg.type !== PING) this.receivedMessages.set(id, reply);
+      void this.sendReply(id, reply);
+    }
+  }
+
+  private async sendReply(id: MsgID, response: MsgResponse | Promise<MsgResponse>) {
+    const transport = this.state;
+    if (transport.status !== "open") return;
+    if (transport.replying.has(id)) {
+      await this.postAndForget(new_MsgResponseWithCode(id, 202, "Message is being processed"));
+      return;
+    }
+    transport.replying.add(id);
+    try {
+      await this.postAndForget(response);
+    } finally {
+      transport.replying.delete(id);
     }
   }
 
