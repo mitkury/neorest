@@ -11,7 +11,8 @@ on a temporary loopback port.
 
 ```sh
 deno check src/Client.ts src/Router.ts
-deno test --allow-net=127.0.0.1 tests/*_test.ts
+deno test tests/*_test.ts
+deno test --allow-net=127.0.0.1 tests/router-websocket.integration.ts
 ```
 
 Creating a client starts the connection. Subscriptions wait for the server's
