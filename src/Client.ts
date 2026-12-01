@@ -53,9 +53,8 @@ export class Client {
   private setupConnectionHandlers() {
     this.conn.onRouteMessage = async (_, msg) => {
       const sub = this.subscribedRoutes.get(msg.route);
-      if (sub) {
-        const action = msg.verb as "POST" | "DELETE";
-        sub.callback({ data: msg.data, action });
+      if (sub && (msg.verb === "POST" || msg.verb === "DELETE" || msg.verb === "UPDATE")) {
+        sub.callback({ data: msg.data, action: msg.verb });
       }
     };
 
@@ -209,8 +208,9 @@ export class Client {
 
   public off(route: string) {
     const sub = this.subscribedRoutes.get(route);
+    if (!sub) return;
     this.subscribedRoutes.delete(route);
-    if (sub && sub.state.status !== "active") {
+    if (sub.state.status !== "active") {
       sub.state.reject(new Error(`Subscription to "${route}" cancelled`));
       if (sub.state.status === "waiting") return;
     }

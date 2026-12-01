@@ -1,240 +1,146 @@
 import { Connection } from "./Connection.ts";
+import { WebSocketStrategy } from "./communicationStrategies/WebSocketStrategy.ts";
+import { type Key, pathToRegexp, regexpToFunction } from "./helpers/pathsToRegexp.ts";
 import {
-  ConnectionSecret,
-  MsgID,
-  MsgResponse,
-  MsgRoute,
-  new_MsgNotFound,
-  new_MsgResponse,
-  new_MsgResponseWithCode,
+  type ConnectionSecret,
+  type MsgRoute,
   new_RouteResponse,
   new_RouteResponseError,
-  Payload,
-  RouteResponse,
-  RouteVerb,
+  type Payload,
+  type RouteResponse,
+  type RouteVerb,
 } from "./types.ts";
-import {
-  Key,
-  match,
-  MatchFunction,
-  pathToRegexp,
-} from "./helpers/pathsToRegexp.ts";
+
+export type RequestContext = {
+  params: Record<string, string>;
+  sender: Connection;
+  data: Payload;
+  headers: Record<string, string>;
+  error?: string;
+  response: Payload;
+  route: string;
+};
+
+type RouteHandler = (ctx: RequestContext) => void | Promise<void>;
+type BroadcastValidator = (conn: Connection, params: Record<string, string>) => boolean | Promise<boolean>;
+
+function compileRoute(route: string) {
+  const keys: Key[] = [];
+  const regexp = pathToRegexp(route, keys);
+  return {
+    pattern: regexp.toString(),
+    match: regexpToFunction(regexp, keys, { decode: decodeURIComponent }),
+  };
+}
+
+type InRoute = ReturnType<typeof compileRoute> & { verb: RouteVerb; handler: RouteHandler };
+type OutRoute = ReturnType<typeof compileRoute> & { validate: BroadcastValidator };
+type Subscription = {
+  checks: { validate: BroadcastValidator; params: Record<string, string> }[];
+  delivery: Promise<void>;
+};
 
 export class Router {
-  /**
-   * The next route subscription id (@TODO: use it to unsubscribe from routes)
-   */
-  private nextRouteSubID: RouteSubID = 0;
-  /**
-   * All the active connections that the route has
-   */
-  private connections: Record<ConnectionSecret, Connection> = {};
-  /**
-   * Routes that the router uses to handle **incoming** messages
-   */
-  private inRoutes: InRouteLayer[] = [];
-  /**
-   * Routes that the roter uses to send messages to the clients
-   */
-  private outRoutes: OutRouteLayer[] = [];
+  private connections = new Map<ConnectionSecret, Connection>();
+  private subscriptions = new Map<Connection, Map<string, Subscription>>();
+  private inRoutes: InRoute[] = [];
+  private outRoutes: OutRoute[] = [];
 
-  constructor() {}
-
-  addSocket(socket: WebSocket, reconnectSecret: ConnectionSecret | null) {
-    if (reconnectSecret && this.connections[reconnectSecret]) {
-      this.connections[reconnectSecret].setSocket(socket);
-    } else {
-      if (reconnectSecret) {
-        console.error("Reconnect secret provided, but no connection found");
-      }
-
-      // @TODO: here perhap use a communication strategy instead for 
-      // the server, using a special http server that can do
-      // http and websocket.
-      const conn = Connection.newServer(socket, (data) => {
-        if (data[0] === "secret") {
-          const secret = data[1] as ConnectionSecret;
-          this.connections[secret] = conn;
-        }
-      });
-
-      conn.onRouteMessage = async (msgId: MsgID, msg: MsgRoute) => {
-        return await this.handleRouteMessage(conn.getSecret(), msgId, msg);
-      };
-
-      conn.onSubscribeToRoute = (route) => {
-        this.subscribeConnectionToRoute(route, conn.getSecret());
-      };
-
-      conn.onUnsubscribeFromRoute = (route) => {
-        this.unsubsctibeConnectionFromRoute(route, conn.getSecret());
-      };
-
-      conn.onClose = () => {
-        this.removeConnection(conn.getSecret());
-      };
+  async addSocket(socket: WebSocket, reconnectSecret: ConnectionSecret | null): Promise<Connection> {
+    const strategy = new WebSocketStrategy(socket);
+    const existing = reconnectSecret ? this.connections.get(reconnectSecret) : undefined;
+    if (existing) {
+      await existing.setStrategy(strategy);
+      return existing;
     }
+
+    let sessionSecret = reconnectSecret;
+    const conn = Connection.newServer(strategy, ([key, value]) => {
+      if (key !== "secret") return;
+      if (typeof value !== "string" || !value || (sessionSecret && value !== sessionSecret)) {
+        throw new Error("Invalid session handshake");
+      }
+      const owner = this.connections.get(value);
+      if (owner && owner !== conn) throw new Error("Session is already registered");
+      this.connections.set(value, conn);
+      sessionSecret = value;
+    });
+    conn.onRouteMessage = (_, msg) => {
+      if (this.connections.get(conn.getSecret()) !== conn) {
+        return Promise.resolve(new_RouteResponseError("Session handshake required"));
+      }
+      return this.handleRouteMessage(conn, msg);
+    };
+    conn.onSubscribeToRoute = (path) => this.subscribeConnectionToRoute(path, conn.getSecret());
+    conn.onUnsubscribeFromRoute = (path) => this.unsubsctibeConnectionFromRoute(path, conn.getSecret());
+    conn.onClose = () => {
+      if (sessionSecret && this.connections.get(sessionSecret) === conn) {
+        this.connections.delete(sessionSecret);
+      }
+      this.subscriptions.delete(conn);
+    };
+    await conn.connect();
+    return conn;
   }
 
-  private async handleRouteMessage(
-    connSecret: ConnectionSecret,
-    msgId: MsgID,
-    msg: MsgRoute,
-  ): Promise<RouteResponse | void> {
+  private async handleRouteMessage(conn: Connection, msg: MsgRoute): Promise<RouteResponse> {
+    let matchedPath = false;
     for (const route of this.inRoutes) {
-      const match = route.match(msg.route);
-      if (match) {
-        let params: Record<string, string> = {};
-        for (let i = 0; i < route.keys.length; i++) {
-          params[route.keys[i]] = match.params[i];
-        }
-
-        const ctx = {
-          params,
-          data: msg.data,
-          headers: msg.headers || {},
-          sender: this.connections[connSecret],
-          route: msg.route,
-        } as RequestContext;
-
-        const verbAndHandler = route.verbs.find((vh) => vh.verb === msg.verb);
-        if (!verbAndHandler) {
-          return new_RouteResponseError(
-            `Route "${msg.route}" does not support verb "${msg.verb}"`,
-          );
-        }
-
-        await verbAndHandler.handler(ctx);
-
-        if (ctx.error) {
-          return new_RouteResponseError(ctx.error);
-        }
-
-        return new_RouteResponse(ctx.response);
-      }
-    }
-  }
-
-  private setInRoute(
-    route: string,
-    verb: RouteVerb,
-    handler: (ctx: RequestContext) => void | Promise<void>,
-  ): RouteSubID {
-    const keys: Key[] = [];
-    const regexp = pathToRegexp(route, keys);
-
-    let targetRoute: InRouteLayer | undefined;
-    for (const r of this.inRoutes) {
-      if (String(r.regexp) === String(regexp)) {
-        targetRoute = r;
-        break;
-      }
-    }
-
-    if (!targetRoute) {
-      targetRoute = {
-        id: this.nextRouteSubID++,
-        route,
-        regexp,
-        match: match(regexp, { decode: decodeURIComponent }),
-        keys: keys.map((k) => String(k.name)),
-        verbs: [],
+      const matched = route.match(msg.route);
+      if (!matched) continue;
+      matchedPath = true;
+      if (route.verb !== msg.verb) continue;
+      const ctx: RequestContext = {
+        params: matched.params,
+        sender: conn,
+        data: msg.data,
+        headers: msg.headers ?? {},
+        response: undefined,
+        route: msg.route,
       };
-
-      this.inRoutes.push(targetRoute);
+      await route.handler(ctx);
+      return ctx.error ? new_RouteResponseError(ctx.error) : new_RouteResponse(ctx.response);
     }
-
-    const verbAndHandler = targetRoute.verbs.find((vh) => vh.verb === verb);
-    if (!verbAndHandler) {
-      targetRoute.verbs.push({
-        // @TODO: perhaps push here the variables of the route, so we can use whatever user defined, e.g: :name, :id, etc
-        verb,
-        handler,
-      });
-    } else {
-      // @TODO: how about having multiple handlers for the same verb?
-      verbAndHandler.handler = handler;
-    }
-
-    return targetRoute.id;
+    return new_RouteResponseError(
+      matchedPath
+        ? `Route "${msg.route}" does not support verb "${msg.verb}"`
+        : `Unknown route "${msg.route}"`,
+    );
   }
 
-  setOutRoute(
-    route: string,
-    validate: (
-      conn: Connection,
-      params: Record<string, string>,
-    ) => boolean | Promise<boolean>,
-  ): RouteSubID {
-    const keys: Key[] = [];
-    const regexp = pathToRegexp(route, keys);
-
-    let targetRoute: OutRouteLayer | undefined;
-    for (const r of this.outRoutes) {
-      if (String(r.regexp) === String(regexp)) {
-        targetRoute = r;
-        break;
-      }
-    }
-
-    if (!targetRoute) {
-      targetRoute = {
-        id: this.nextRouteSubID++,
-        route,
-        regexp,
-        match: match(regexp, { decode: decodeURIComponent }),
-        keys: keys.map((k) => String(k.name)),
-        listeners: [],
-        validate,
-      };
-
-      this.outRoutes.push(targetRoute);
-    }
-
-    return targetRoute.id;
-  }
-
-  onPost(
-    route: string,
-    handler: (ctx: RequestContext) => void | Promise<void>,
-  ): this {
-    this.setInRoute(route, "POST", handler);
-
+  private setInRoute(path: string, verb: RouteVerb, handler: RouteHandler): this {
+    const route = { ...compileRoute(path), verb, handler };
+    const index = this.inRoutes.findIndex((r) => r.pattern === route.pattern && r.verb === verb);
+    if (index === -1) this.inRoutes.push(route);
+    else this.inRoutes[index] = route;
     return this;
   }
 
-  onGet(
-    route: string,
-    handler: (ctx: RequestContext) => void | Promise<void>,
-  ): this {
-    this.setInRoute(route, "GET", handler);
-
-    return this;
+  onPost(route: string, handler: RouteHandler): this {
+    return this.setInRoute(route, "POST", handler);
+  }
+  onGet(route: string, handler: RouteHandler): this {
+    return this.setInRoute(route, "GET", handler);
+  }
+  onDelete(route: string, handler: RouteHandler): this {
+    return this.setInRoute(route, "DELETE", handler);
   }
 
-  onDelete(
-    route: string,
-    handler: (ctx: RequestContext) => void | Promise<void>,
-  ): this {
-    this.setInRoute(route, "DELETE", handler);
-
-    return this;
+  setOutRoute(path: string, validate: BroadcastValidator): number {
+    const route = { ...compileRoute(path), validate };
+    const index = this.outRoutes.findIndex((r) => r.pattern === route.pattern);
+    if (index !== -1) return index;
+    return this.outRoutes.push(route) - 1;
   }
 
-  onValidateBroadcast(
-    route: string,
-    validate: (
-      conn: Connection,
-      params: Record<string, string>,
-    ) => boolean | Promise<boolean>,
-  ): this {
+  onValidateBroadcast(route: string, validate: BroadcastValidator): this {
     this.setOutRoute(route, validate);
-
     return this;
   }
 
   post(route: string, conn: Connection, payload: Payload) {
-    this.connections[conn.getSecret()].sendToRoute(route, "POST", payload);
+    if (this.connections.get(conn.getSecret()) !== conn) throw new Error("Connection is not registered");
+    conn.sendToRoute(route, "POST", payload);
   }
 
   broadcastPost(route: string, payload: Payload, exceptConn?: Connection) {
@@ -250,133 +156,44 @@ export class Router {
   }
 
   subscribeConnectionToRoute(path: string, connSecret: ConnectionSecret) {
-    if (!this.connections[connSecret]) {
-      throw new Error(`Connection with id ${connSecret} does not exist`);
-    }
-
+    const conn = this.connections.get(connSecret);
+    if (!conn) throw new Error("Connection is not registered");
+    const routes = this.subscriptions.get(conn) ?? new Map<string, Subscription>();
+    if (routes.has(path)) return;
+    const checks = [];
     for (const route of this.outRoutes) {
-      const match = route.match(path);
-      if (match) {
-        route.listeners.push({
-          conn: connSecret,
-          params: Object.values(match.params),
-        });
-      }
+      const matched = route.match(path);
+      if (matched) checks.push({ validate: route.validate, params: matched.params });
     }
+    if (!checks.length) throw new Error(`Unknown broadcast route "${path}"`);
+    routes.set(path, { checks, delivery: Promise.resolve() });
+    this.subscriptions.set(conn, routes);
   }
 
   unsubsctibeConnectionFromRoute(path: string, connSecret: ConnectionSecret) {
-    if (!this.connections[connSecret]) {
-      throw new Error(`Connection with id ${connSecret} does not exist`);
-    }
-
-    for (const route of this.outRoutes) {
-      const match = route.match(path);
-      if (match) {
-        route.listeners = route.listeners.filter((l) => l.conn !== connSecret);
-      }
-    }
+    const conn = this.connections.get(connSecret);
+    if (!conn) throw new Error("Connection is not registered");
+    this.subscriptions.get(conn)?.delete(path);
   }
 
   private internalBroadcast(
-    route: string,
+    path: string,
     action: "POST" | "DELETE" | "UPDATE",
-    payload: Payload,
-    exceptConn?: Connection,
+    data: Payload,
+    except?: Connection,
   ) {
-    // @TODO: consider to create a route if it does not exist
-
-    const verb = action as RouteVerb;
-
-    for (const r of this.outRoutes) {
-      const match = r.match(route);
-      if (match) {
-        const paramsArr = Object.values(match.params);
-        for (const listener of r.listeners) {
-          const conn = this.connections[listener.conn];
-          if (conn !== exceptConn) {
-            // Make sure the params match.
-            // That means that the listener is subscribed to the exact same route
-            let paramsMatch = true;
-            for (let i = 0; i < listener.params.length; i++) {
-              if (listener.params[i] !== paramsArr[i]) {
-                paramsMatch = false;
-                break;
-              }
-            }
-
-            if (paramsMatch) {
-              const isValidForListener = r.validate(
-                conn,
-                match.params as Record<string, string>,
-              );
-              if (isValidForListener instanceof Promise) {
-                isValidForListener.then((isValid) => {
-                  if (isValid) {
-                    conn.sendToRoute(route, verb, payload);
-                  }
-                });
-              } else if (isValidForListener) {
-                conn.sendToRoute(route, verb, payload);
-              }
-            }
+    for (const [conn, routes] of this.subscriptions) {
+      const sub = routes.get(path);
+      if (!sub || conn === except) continue;
+      sub.delivery = sub.delivery.then(async () => {
+        if (this.subscriptions.get(conn)?.get(path) !== sub) return;
+        for (const check of sub.checks) {
+          if (await check.validate(conn, check.params)) {
+            if (this.subscriptions.get(conn)?.get(path) === sub) conn.sendToRoute(path, action, data);
+            return;
           }
         }
-      }
-    }
-  }
-
-  private removeConnection(connSecret: ConnectionSecret) {
-    delete this.connections[connSecret];
-
-    for (const route of this.outRoutes) {
-      route.listeners.filter((l) => l.conn !== connSecret);
+      }).catch((error) => console.error("Broadcast validation failed", error));
     }
   }
 }
-
-type RouteHandler = (ctx: RequestContext) => void | Promise<void>;
-
-type RouteSubID = number;
-
-type RouteListener = {
-  conn: ConnectionSecret;
-  params: string[];
-};
-
-type VerbAndHandler = {
-  verb: RouteVerb;
-  handler: RouteHandler;
-};
-
-type InRouteLayer = {
-  id: RouteSubID;
-  route: string;
-  regexp: RegExp;
-  match: MatchFunction;
-  keys: string[];
-  verbs: VerbAndHandler[];
-};
-
-type OutRouteLayer = {
-  id: RouteSubID;
-  route: string;
-  regexp: RegExp;
-  match: MatchFunction;
-  keys: string[];
-  listeners: RouteListener[];
-  validate: (
-    conn: Connection,
-    params: Record<string, string>,
-  ) => boolean | Promise<boolean>;
-};
-
-export type RequestContext = {
-  params: Record<string, string>;
-  sender: Connection;
-  data: Payload;
-  headers: Record<string, string>;
-  error?: string;
-  response: Payload;
-  route: string;
-};

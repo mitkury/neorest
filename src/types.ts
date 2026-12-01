@@ -12,7 +12,7 @@ export type SentMessages = {
   sentAmount: number;
 }
 
-export type RouteVerb = "ANY" | "GET" | "POST" | "DELETE" | "LISTEN" | "RESPONSE";
+export type RouteVerb = "ANY" | "GET" | "POST" | "DELETE" | "UPDATE" | "LISTEN" | "RESPONSE";
 
 export interface MsgType {
   type: string;

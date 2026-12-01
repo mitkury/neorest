@@ -37,7 +37,7 @@ export class Connection {
   private receivedMessages = new Map<MsgID, TrackedPromise<MsgResponse>>();
   private rateWindowStarted = 0;
   private messagesSentInASecond = 0;
-  private header: Record<string, Payload> = {};
+  private header: Record<string, Payload> = Object.create(null);
   private strategy: CommunicationStrategy;
   private state: TransportState = { status: "idle" };
   private generation = 0;
@@ -309,8 +309,14 @@ export class Connection {
   }
 
   private handleDataSet(msgId: MsgID, msg: MsgDataSet): MsgResponse {
+    const previous = this.header[msg.key];
     this.header[msg.key] = msg.value;
-    this.onDataSet([msg.key, msg.value]);
+    try {
+      this.onDataSet([msg.key, msg.value]);
+    } catch (error) {
+      this.header[msg.key] = previous;
+      throw error;
+    }
     return new_MsgResponseOK(msgId, [msg.key, msg.value]);
   }
 

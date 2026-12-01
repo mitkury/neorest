@@ -12,23 +12,25 @@ export class WebSocketStrategy implements CommunicationStrategy {
   private closeCallback?: () => void;
   private openCallback?: () => void;
 
-  constructor(private url: string) {}
+  constructor(private endpoint: string | WebSocket) {}
 
   async connect(): Promise<void> {
     if (this.state.status === "open") return;
     if (this.state.status === "connecting") return this.state.ready;
 
-    const socket = new WebSocket(this.url);
+    const socket = typeof this.endpoint === "string" ? new WebSocket(this.endpoint) : this.endpoint;
+    if (socket.readyState > WebSocket.OPEN) throw new Error("WebSocket has already closed");
     const { promise: ready, resolve, reject } = Promise.withResolvers<void>();
     const attempt = { status: "connecting", socket, ready, reject } as const;
     this.state = attempt;
 
-    socket.onopen = () => {
+    const opened = () => {
       if (this.state !== attempt) return;
       this.state = { status: "open", socket };
       resolve();
       this.openCallback?.();
     };
+    socket.onopen = opened;
     socket.onerror = (error) => {
       if (this.state === attempt) {
         this.disconnect(error);
@@ -45,6 +47,7 @@ export class WebSocketStrategy implements CommunicationStrategy {
       this.state = { status: "disconnected" };
       this.closeCallback?.();
     };
+    if (socket.readyState === WebSocket.OPEN) opened();
     return ready;
   }
 
